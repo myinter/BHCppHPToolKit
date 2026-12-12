@@ -30,7 +30,7 @@
 #include <iostream>
 #include <algorithm>
 #include <atomic>
-#include <stack>
+#include <cstring>
 
 // ----------------------------
 // SegmentedObjectPool 定义 / Definition
@@ -54,7 +54,7 @@ class SegmentedObjectPool {
         std::atomic_flag flag = ATOMIC_FLAG_INIT;
         inline void lock() noexcept {
             while (flag.test_and_set(std::memory_order_acquire)) {
-#if defined(__x86_64__) || defined(__i386__)
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
                 __builtin_ia32_pause();
 #endif
             }
@@ -72,14 +72,17 @@ class SegmentedObjectPool {
         ~LockGuard() { lock.unlock(); }
     };
 
-    std::stack<T*> free_stack_;   // 空闲对象栈 Free objects stack
+    void* freeHead_ = nullptr;  // Free slots store the next pointer in place.
 
 public:
     using value_type = T;
 
     inline static SegmentedObjectPool& instance() {
-        static SegmentedObjectPool inst;
-        return inst;
+        // Static caches can outlive a lazily initialized per-type pool.
+        // Match SegmentedShared: keep singleton storage until process exit.
+        // Explicitly constructed pools still release their segments via RAII.
+        static auto* const inst = new SegmentedObjectPool();
+        return *inst;
     }
 
     explicit SegmentedObjectPool(std::size_t min_pages_per_segment = 0, double growth = 1.0)
@@ -92,53 +95,36 @@ public:
     SegmentedObjectPool(const SegmentedObjectPool&) = delete;
     SegmentedObjectPool& operator=(const SegmentedObjectPool&) = delete;
 
-    // 分配对象 / Allocate object
     template <class... Args>
     T* allocate(Args&&... args) {
-        // 1. 优先使用 stack 中的空闲对象
-        if (!free_stack_.empty()) {
-            T* obj = free_stack_.top();
-            free_stack_.pop();
-            new (obj) T(std::forward<Args>(args)...);
-            obj->mark_in_use();
-            ++live_count_;
-            return obj;
+        auto* slot = takeSlot();
+        try {
+            auto* object = new (slot) T(std::forward<Args>(args)...);
+            object->mark_in_use();
+            return object;
+        } catch (...) {
+            returnSlot(slot);
+            throw;
         }
-
-        // 2. 分配未初始化空间
-        if (!segments_.empty()) {
-            Segment& seg = segments_.back();
-            if (seg.next_uninit < seg.capacity) {
-                unsigned char* ptr = seg.data + seg.next_uninit * slot_size_;
-                ++seg.next_uninit;
-                T* obj = reinterpret_cast<T*>(ptr);
-                new (obj) T(std::forward<Args>(args)...);
-                obj->mark_in_use();
-                ++live_count_;
-                return obj;
-            }
-        }
-
-        // 3. 扩容新段
-        add_segment_();
-        Segment& seg = segments_.back();
-        unsigned char* ptr = seg.data + seg.next_uninit * slot_size_;
-        ++seg.next_uninit;
-        T* obj = reinterpret_cast<T*>(ptr);
-        new (obj) T(std::forward<Args>(args)...);
-        obj->mark_in_use();
-        ++live_count_;
-        return obj;
     }
 
-    // 回收对象 / Deallocate object
-    void deallocate(T* p) noexcept {
-        
-        if (!p) return;
-        p->~T();
-        free_stack_.push(p);  // 直接压入 stack
-        --live_count_;
+    void deallocate(T* object) noexcept {
+        if (!object) return;
+        object->~T();
+        returnSlot(object);
+    }
 
+    // Raw slots let allocate_shared construct and destroy its control block
+    // outside the pool lock, including callbacks that may re-enter this pool.
+    T* atomic_allocate_storage() {
+        LockGuard guard(lock_);
+        return static_cast<T*>(takeSlot());
+    }
+
+    void atomic_deallocate_storage(T* slot) noexcept {
+        if (!slot) return;
+        LockGuard guard(lock_);
+        returnSlot(slot);
     }
 
     // =============================================================
@@ -165,10 +151,11 @@ public:
     // 清空池子 / Clear all memory
     void clear() noexcept {
         for (auto& seg : segments_) {
-            ::operator delete(seg.data);
+            freeStorage(seg.data);
             seg.data = nullptr;
         }
         segments_.clear();
+        freeHead_ = nullptr;
         live_count_ = 0;
         next_pages_hint_ = pages_per_segment_base_;
     }
@@ -183,16 +170,43 @@ private:
     // 分配和回收操作的具体实现
     // The specific implementation of allocation and recycling operations
 
-    std::size_t compute_min_pages(std::size_t user_min_pages) const noexcept {
-        const std::size_t ps = page_size_;
-        const std::size_t ss = slot_size_;
-        const std::size_t l = foudations::lcm(ps, ss);
-        std::size_t min_pages = l / ps;
-        if (user_min_pages > 0) {
-            std::size_t k = (user_min_pages + min_pages - 1) / min_pages;
-            min_pages *= k;
+    void* takeSlot() {
+        void* slot;
+        if (freeHead_) {
+            slot = freeHead_;
+            std::memcpy(&freeHead_, slot, sizeof(freeHead_));
+        } else {
+            if (segments_.empty() || segments_.back().next_uninit == segments_.back().capacity)
+                add_segment_();
+            auto& segment = segments_.back();
+            slot = segment.data + segment.next_uninit++ * slot_size_;
         }
-        return min_pages;
+        ++live_count_;
+        return slot;
+    }
+
+    void returnSlot(void* slot) noexcept {
+        std::memcpy(slot, &freeHead_, sizeof(freeHead_));
+        freeHead_ = slot;
+        --live_count_;
+    }
+
+    std::size_t compute_min_pages(std::size_t requested) const noexcept {
+        const auto needed = slot_size_ / page_size_ + (slot_size_ % page_size_ != 0);
+        return std::max(needed, requested);
+    }
+
+    static void* allocateStorage(std::size_t bytes) {
+        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+            return ::operator new(bytes, std::align_val_t{alignof(T)});
+        return ::operator new(bytes);
+    }
+
+    static void freeStorage(void* data) noexcept {
+        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+            ::operator delete(data, std::align_val_t{alignof(T)});
+        else
+            ::operator delete(data);
     }
 
     void add_segment_() {
@@ -209,8 +223,13 @@ private:
         }
         const std::size_t seg_bytes = next_pages_hint_ * page_size_;
         const std::size_t capacity = seg_bytes / slot_size_;
-        unsigned char* raw = static_cast<unsigned char*>(::operator new(seg_bytes));
-        segments_.emplace_back(raw, capacity);
+        unsigned char* raw = static_cast<unsigned char*>(allocateStorage(seg_bytes));
+        try {
+            segments_.emplace_back(raw, capacity);
+        } catch (...) {
+            freeStorage(raw);
+            throw;
+        }
     }
 
 private:

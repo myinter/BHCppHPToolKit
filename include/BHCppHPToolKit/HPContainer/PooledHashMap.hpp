@@ -165,8 +165,12 @@ public:
         size_type _index = 0;
     };
 
-    PooledHashMap() {
-        rehash(8);
+    PooledHashMap() = default;
+
+    explicit PooledHashMap(BlockMemPool& pool) noexcept : _pool(&pool) {}
+
+    PooledHashMap(BlockMemPool& pool, size_type bucketCount) : _pool(&pool) {
+        rehash(bucketCount);
     }
 
     explicit PooledHashMap(size_type bucketCount) {
@@ -184,7 +188,8 @@ public:
     }
 
     PooledHashMap(PooledHashMap&& other) noexcept
-        : _storage(std::move(other._storage)),
+        : _pool(other._pool),
+          _storage(std::move(other._storage)),
           _entries(other._entries),
           _bucketCount(other._bucketCount),
           _size(other._size),
@@ -225,6 +230,7 @@ public:
 
         destroy_all_entries();
         _storage = std::move(other._storage);
+        _pool = other._pool;
         _entries = other._entries;
         _bucketCount = other._bucketCount;
         _size = other._size;
@@ -406,6 +412,7 @@ public:
     }
 
     void reserve(size_type count) {
+        if (count == 0) return;
         const size_type required = static_cast<size_type>(static_cast<float>(count) / _maxLoadFactor) + 1;
         if (required > _bucketCount) {
             rehash(required);
@@ -414,13 +421,15 @@ public:
 
     void rehash(size_type count) {
         const size_type newBucketCount = normalize_bucket_count(std::max<size_type>(count, 8));
-        BlockMemPool::ByteBlock newStorage = pool_instance().allocate(sizeof(Entry) * newBucketCount, true);
+        BlockMemPool::ByteBlock newStorage = storagePool().allocate(sizeof(Entry) * newBucketCount, true);
         Entry* newEntries = reinterpret_cast<Entry*>(newStorage.bytes());
         std::memset(newEntries, 0, sizeof(Entry) * newBucketCount);
 
         Entry* oldEntries = _entries;
         const size_type oldBucketCount = _bucketCount;
 
+        // Keep old slots alive until all occupied entries have been moved.
+        auto oldStorage = std::move(_storage);
         _storage = std::move(newStorage);
         _entries = newEntries;
         _bucketCount = newBucketCount;
@@ -443,9 +452,9 @@ public:
     }
 
 private:
-    static BlockMemPool& pool_instance() {
-        static BlockMemPool pool;
-        return pool;
+    BlockMemPool& storagePool() const {
+        if (_pool) return *_pool;
+        return BlockMemPool::global();
     }
 
     static size_type normalize_bucket_count(size_type value) noexcept {
@@ -459,7 +468,9 @@ private:
         }
 
         if (static_cast<float>(_size + _erasedCount + 1) / static_cast<float>(_bucketCount) > _maxLoadFactor) {
-            rehash(_bucketCount * 2);
+            const bool liveLoadRequiresGrowth =
+                static_cast<float>(_size + 1) / static_cast<float>(_bucketCount) > _maxLoadFactor;
+            rehash(liveLoadRequiresGrowth ? _bucketCount * 2 : _bucketCount);
         }
     }
 
@@ -563,6 +574,7 @@ private:
     }
 
 private:
+    BlockMemPool* _pool = nullptr;
     BlockMemPool::ByteBlock _storage;
     Entry* _entries = nullptr;
     size_type _bucketCount = 0;

@@ -130,7 +130,7 @@ inline bool sysctlUnsignedInt(const char* name, unsigned int& value) {
 #endif
 
 // 收集CPU核心信息列表 / Collect CPU core information list
-std::vector<CPUCoreInfo> collectCPUCoreInfos() {
+inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
     std::vector<CPUCoreInfo> infos;
 
 #ifdef _WIN32

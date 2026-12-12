@@ -31,6 +31,12 @@ public:
 
     PooledVector() = default;
 
+    explicit PooledVector(BlockMemPool& pool) noexcept : _pool(&pool) {}
+
+    PooledVector(BlockMemPool& pool, size_type count) : _pool(&pool) {
+        resize(count);
+    }
+
     explicit PooledVector(size_type count) {
         resize(count);
     }
@@ -57,7 +63,8 @@ public:
     }
 
     PooledVector(PooledVector&& other) noexcept
-        : _storage(std::move(other._storage)),
+        : _pool(other._pool),
+          _storage(std::move(other._storage)),
           _data(other._data),
           _size(other._size),
           _capacity(other._capacity) {
@@ -90,6 +97,7 @@ public:
 
         destroy_elements(0, _size);
         _storage = std::move(other._storage);
+        _pool = other._pool;
         _data = other._data;
         _size = other._size;
         _capacity = other._capacity;
@@ -139,7 +147,7 @@ public:
             return;
         }
 
-        auto newStorage = pool_instance().allocate(std::max<std::size_t>(sizeof(T) * newCapacity, sizeof(T)));
+        auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * newCapacity, sizeof(T)));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
 
         size_type i = 0;
@@ -172,7 +180,7 @@ public:
             return;
         }
 
-        auto newStorage = pool_instance().allocate(sizeof(T) * _size);
+        auto newStorage = storagePool().allocate(sizeof(T) * _size);
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
 
         size_type i = 0;
@@ -282,9 +290,9 @@ public:
     }
 
 private:
-    static BlockMemPool& pool_instance() {
-        static BlockMemPool pool;
-        return pool;
+    BlockMemPool& storagePool() const {
+        if (_pool) return *_pool;
+        return BlockMemPool::global();
     }
 
     void ensure_capacity_for_one_more() {
@@ -303,6 +311,7 @@ private:
     }
 
 private:
+    BlockMemPool* _pool = nullptr;
     BlockMemPool::ByteBlock _storage;
     T* _data = nullptr;
     size_type _size = 0;

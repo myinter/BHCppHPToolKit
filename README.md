@@ -21,8 +21,6 @@ It focuses on:
 - `Header-only`: easy to integrate, easy to distribute, minimal linking overhead.  
   `Header-only`：接入简单，分发方便，减少链接层复杂度。
 
-- `C++11 compatible`: suitable for older production codebases and legacy toolchains.  
-  兼容 `C++11`：适合老项目、旧编译器环境和稳定型工程代码库。
 
 - `Performance-oriented`: reduces repeated allocation, improves locality, and avoids unnecessary heavyweight abstractions.  
   面向性能：减少频繁分配释放，提升内存局部性，尽量避免过重抽象带来的额外开销。
@@ -99,16 +97,37 @@ It focuses on:
 
 ## Requirements | 依赖要求
 
-- C++11 or newer  
-  `C++11` 及以上
+- C++20 or newer
+  `C++20` 及以上
 
-- A compiler with decent C++11 support  
-  支持较完整 `C++11` 的编译器
+- A compiler with decent C++20 support
+  支持较完整 `C++20` 的编译器
 
 - CMake 3.20+ for the packaged build/install flow  
   如果使用 CMake 安装流程，建议使用 `CMake 3.20+`
 
 ## Quick Start | 快速开始
+
+### vcpkg overlay | 本地端口
+
+Run in a shell with vcpkg on PATH. Use the overlay until the port lands in the public registry.
+将 vcpkg 加入 PATH。在官方注册表收录前，可从源码仓库使用本地端口。
+
+```sh
+git clone --branch v0.2.0 https://github.com/myinter/BHCppHPToolKit.git
+cd BHCppHPToolKit
+vcpkg install bhcpphptoolkit --overlay-ports="$PWD/ports" --classic
+cmake -S examples/find_package -B out -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_MANIFEST_MODE=OFF
+cmake --build out
+```
+
+For manifest projects add `bhcpphptoolkit` to dependencies and set `VCPKG_OVERLAY_PORTS` to the absolute path of this checkout's `ports` directory.
+清单项目在 dependencies 加入 `bhcpphptoolkit`，将 `VCPKG_OVERLAY_PORTS` 设为本仓库 `ports` 的绝对路径。
+
+### Migration to 0.2 | 升级到 0.2
+
+Use C++20 and the `include/` directory. Global worker queues are opt-in. Define `BH_ENABLE_GLOBAL_QUEUES` consistently across all translation units to enable them. `BH_DISABLE_GLOBAL_QUEUES` takes precedence.
+使用 C++20 和 `include/` 目录。默认不启动全局工作队列。如需启用，请为所有编译单元统一定义 `BH_ENABLE_GLOBAL_QUEUES`。`BH_DISABLE_GLOBAL_QUEUES` 优先。
 
 ### Include Directly | 直接包含
 
@@ -121,12 +140,12 @@ Or include individual modules:
 或者按模块单独包含：
 
 ```cpp
-#include <Memory/BlockMemPool.hpp>
-#include <Memory/SegmentedObjectPool.hpp>
-#include <HPContainer/PooledVector.hpp>
-#include <HPContainer/PooledLinkedHashList.hpp>
-#include <MultiPlatforms/PlatformThread.hpp>
-#include <MultiThreadAndMutex/BHSync.hpp>
+#include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
+#include <BHCppHPToolKit/Memory/SegmentedObjectPool.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledLinkedHashList.hpp>
+#include <BHCppHPToolKit/MultiPlatforms/PlatformThread.hpp>
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHSync.hpp>
 ```
 
 ### CMake Integration | CMake 接入
@@ -147,8 +166,9 @@ Configure and build:
 配置并构建：
 
 ```bash
-cmake -S . -B build
+cmake -S . -B build -DBHCPPHP_TOOLKIT_TESTS=ON
 cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
 Install to a local prefix:

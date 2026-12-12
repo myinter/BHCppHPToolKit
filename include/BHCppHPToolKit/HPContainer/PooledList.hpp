@@ -19,16 +19,37 @@
 #include "../Memory/SegmentedObjectPool.hpp"
 #include <functional>
 #include <stdexcept>
-#include <unordered_map>
+#include "PooledHashMap.hpp"
 #include <cstddef>
 #include <utility>
+#include <type_traits>
 
-template <typename T>
+namespace pooled_list_detail {
+template<typename Node, typename... Args>
+Node* create(BlockMemPool& pool, Args&&... args) {
+    if constexpr (alignof(Node) > alignof(std::max_align_t)) {
+        throw std::invalid_argument("BlockMemPool does not support this node alignment");
+    }
+    auto block = pool.allocate(sizeof(Node));
+    auto* node = new (block.bytes()) Node(std::forward<Args>(args)...);
+    node->backing = std::move(block);
+    return node;
+}
+
+template<typename Node>
+void destroy(Node* node) {
+    auto block = std::move(node->backing);
+    node->~Node();
+}
+} // namespace pooled_list_detail
+
+template <typename T, bool OwnPool = false>
 class PooledList {
     
     
 public:
     struct LinkedListNode : public PooledObject<LinkedListNode> {
+        BlockMemPool::ByteBlock backing;
         T value;
         LinkedListNode* prev = nullptr;
         LinkedListNode* next = nullptr;
@@ -39,6 +60,9 @@ public:
     };
 
     PooledList() = default;
+    explicit PooledList(BlockMemPool& pool) noexcept : blockPool_(&pool) {}
+    PooledList(const PooledList&) = delete;
+    PooledList& operator=(const PooledList&) = delete;
     ~PooledList() { clear(); }
 
     bool empty() const noexcept { return _size == 0; }
@@ -52,7 +76,7 @@ public:
     // -------- 插入 --------
     template <typename... Args>
     void push_back(Args&&... args) {
-        LinkedListNode* n = LinkedListNode::create(std::forward<Args>(args)...);
+        LinkedListNode* n = create_node(std::forward<Args>(args)...);
         if (!_head) {
             _head = _tail = n;
         } else {
@@ -65,7 +89,7 @@ public:
 
     template <typename... Args>
     void push_front(Args&&... args) {
-        LinkedListNode* n = LinkedListNode::create(std::forward<Args>(args)...);
+        LinkedListNode* n = create_node(std::forward<Args>(args)...);
         if (!_head) {
             _head = _tail = n;
         } else {
@@ -79,7 +103,7 @@ public:
     // -------- 插入指定值 --------
     void insert(std::size_t pos, const T& value) {
         if (pos > _size) throw std::out_of_range("PooledList insert position out of range");
-        LinkedListNode* n = LinkedListNode::create(value);
+        LinkedListNode* n = create_node(value);
         if (pos == 0) {
             n->next = _head;
             if (_head) _head->prev = n;
@@ -103,6 +127,9 @@ public:
 
     // -------- 插入另一个 PooledList (move) --------
     void insert_list(std::size_t pos, PooledList&& other) {
+        if (blockPool_ != other.blockPool_ || (OwnPool && !blockPool_)) {
+            throw std::invalid_argument("Cannot transfer nodes between separate pools");
+        }
         if (pos > _size) throw std::out_of_range("PooledList insert position out of range");
         if (other.empty()) return;
 
@@ -179,6 +206,27 @@ public:
 
     }
 
+    void move_to_front(LinkedListNode* node) noexcept {
+        if (!node || node == _head) return;
+        unlink(node);
+        node->prev = nullptr;
+        node->next = _head;
+        _head->prev = node;
+        _head = node;
+    }
+
+    void move_to_back(LinkedListNode* node) noexcept {
+        if (!node || node == _tail) return;
+        unlink(node);
+        node->next = nullptr;
+        node->prev = _tail;
+        _tail->next = node;
+        _tail = node;
+    }
+
+    LinkedListNode* front_node() noexcept { return _head; }
+    LinkedListNode* back_node() noexcept { return _tail; }
+
     void erase(std::size_t idx) {
 
         LinkedListNode* cur = nodeAt(idx);
@@ -188,13 +236,8 @@ public:
 
     void erase(LinkedListNode* n) {
         if (!n) return;
-        LinkedListNode* prev = n->prev;
-        LinkedListNode* next = n->next;
-
-        if (prev) prev->next = next; else _head = next;
-        if (next) next->prev = prev; else _tail = prev;
-
-        n->recycle();
+        unlink(n);
+        recycle_node(n);
         --_size;
 
     }
@@ -206,7 +249,7 @@ public:
         LinkedListNode* cur = _head;
         while (cur) {
             LinkedListNode* next = cur->next;
-            cur->recycle();
+            recycle_node(cur);
             cur = next;
         }
         _head = _tail = nullptr;
@@ -249,7 +292,29 @@ public:
     }
 
 private:
+    template<typename... Args>
+    LinkedListNode* create_node(Args&&... args) {
+        if (blockPool_) {
+            return pooled_list_detail::create<LinkedListNode>(*blockPool_, std::forward<Args>(args)...);
+        }
+        if constexpr (OwnPool) return pool_.allocate(std::forward<Args>(args)...);
+        else return LinkedListNode::create(std::forward<Args>(args)...);
+    }
 
+    void recycle_node(LinkedListNode* node) {
+        if (node->backing.bytes()) pooled_list_detail::destroy(node);
+        else if constexpr (OwnPool) pool_.deallocate(node);
+        else node->recycle();
+    }
+
+    void unlink(LinkedListNode* node) noexcept {
+        if (node->prev) node->prev->next = node->next; else _head = node->next;
+        if (node->next) node->next->prev = node->prev; else _tail = node->prev;
+    }
+
+    BlockMemPool* blockPool_ = &BlockMemPool::global();
+    struct NoPool {};
+    [[no_unique_address]] std::conditional_t<OwnPool, SegmentedObjectPool<LinkedListNode>, NoPool> pool_;
     LinkedListNode* _head = nullptr;
     LinkedListNode* _tail = nullptr;
 
@@ -259,7 +324,7 @@ private:
 };
 
 template <typename K, typename V, typename Pred>
-void erase_if(std::unordered_map<K, V>& umap, Pred pred) {
+void erase_if(PooledHashMap<K, V>& umap, Pred pred) {
     for (auto it = umap.begin(); it != umap.end(); ) {
         if (pred(it->first, it->second)) {
             it = umap.erase(it);  // 删除并获取下一个迭代器
@@ -273,6 +338,7 @@ template <typename T>
 class PooledHashList {
 private:
     struct LinkedListNode : public PooledObject<LinkedListNode> {
+        BlockMemPool::ByteBlock backing;
         T value;
         LinkedListNode* prev = nullptr;
         LinkedListNode* next = nullptr;
@@ -285,7 +351,21 @@ private:
     LinkedListNode* _head = nullptr;
     LinkedListNode* _tail = nullptr;
 
-    std::unordered_map<size_t, LinkedListNode *> _indexCache;
+    BlockMemPool* blockPool_ = &BlockMemPool::global();
+    PooledHashMap<size_t, LinkedListNode *> _indexCache;
+
+    template<typename... Args>
+    LinkedListNode* create_node(Args&&... args) {
+        if (blockPool_) {
+            return pooled_list_detail::create<LinkedListNode>(*blockPool_, std::forward<Args>(args)...);
+        }
+        return LinkedListNode::create(std::forward<Args>(args)...);
+    }
+
+    static void recycle_node(LinkedListNode* node) {
+        if (node->backing.bytes()) pooled_list_detail::destroy(node);
+        else node->recycle();
+    }
 
     std::size_t _size = 0;
 
@@ -296,6 +376,11 @@ public:
         _indexCache.rehash(cacheMaxSize);
     }
 
+    PooledHashList(BlockMemPool& pool, size_t cacheMaxSize = 128)
+        : blockPool_(&pool), _indexCache(pool, cacheMaxSize), _cacheMaxSize(cacheMaxSize) {}
+
+    PooledHashList(const PooledHashList&) = delete;
+    PooledHashList& operator=(const PooledHashList&) = delete;
     ~PooledHashList() { clear(); }
 
     bool empty() const noexcept { return _size == 0; }
@@ -307,7 +392,7 @@ public:
     // -------- 插入 --------
     template <typename... Args>
     void push_back(Args&&... args) {
-        LinkedListNode* n = LinkedListNode::create(std::forward<Args>(args)...);
+        LinkedListNode* n = create_node(std::forward<Args>(args)...);
         if (!_head) {
             _head = _tail = n;
         } else {
@@ -335,7 +420,7 @@ public:
 
     template <typename... Args>
     void push_front(Args&&... args) {
-        LinkedListNode* n = LinkedListNode::create(std::forward<Args>(args)...);
+        LinkedListNode* n = create_node(std::forward<Args>(args)...);
         if (!_head) {
             _head = _tail = n;
         } else {
@@ -358,7 +443,7 @@ public:
             push_back(value);
         } else {
             LinkedListNode* cur = nodeAt(pos);
-            LinkedListNode* n = LinkedListNode::create(value);
+            LinkedListNode* n = create_node(value);
             LinkedListNode* prev = cur->prev;
             prev->next = n;
             n->prev = prev;
@@ -380,6 +465,9 @@ public:
 
     // -------- 插入另一个 PooledList (move) --------
     void insert_list(std::size_t pos, PooledHashList&& other) {
+        if (blockPool_ != other.blockPool_) {
+            throw std::invalid_argument("Cannot transfer nodes between separate pools");
+        }
         if (pos > _size) throw std::out_of_range("PooledList insert position out of range");
         if (other.empty()) return;
 
@@ -440,7 +528,7 @@ public:
         }
 
         // 从缓存中检索idx对应节点
-        typename std::unordered_map<size_t, LinkedListNode *>::iterator cacheIt = _indexCache.find(idx);
+        typename PooledHashMap<size_t, LinkedListNode *>::iterator cacheIt = _indexCache.find(idx);
         if (cacheIt != _indexCache.end()) {
             return cacheIt->second;
         }
@@ -562,7 +650,7 @@ public:
         if (prev) prev->next = next; else _head = next;
         if (next) next->prev = prev; else _tail = prev;
 
-        n->recycle();
+        recycle_node(n);
         --_size;
 
     }
@@ -587,11 +675,12 @@ public:
         LinkedListNode* cur = _head;
         while (cur) {
             LinkedListNode* next = cur->next;
-            cur->recycle();
+            recycle_node(cur);
             cur = next;
         }
         _head = _tail = nullptr;
         _size = 0;
+        _indexCache.clear();
     }
 
     void for_each(const std::function<void(T&)>& fn) {

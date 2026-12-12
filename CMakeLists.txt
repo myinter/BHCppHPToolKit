@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     BHCppHPToolKit
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "A header-only high-performance C++ toolkit"
     LANGUAGES CXX
 )
@@ -13,57 +13,24 @@ include(GNUInstallDirs)
 add_library(BHCppHPToolKit INTERFACE)
 add_library(BHCppHPToolKit::BHCppHPToolKit ALIAS BHCppHPToolKit)
 
-target_compile_features(BHCppHPToolKit INTERFACE cxx_std_11)
+target_compile_features(BHCppHPToolKit INTERFACE cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(BHCppHPToolKit INTERFACE Threads::Threads)
 
 target_include_directories(
     BHCppHPToolKit
     INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/BHCppHPToolKit>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/BHCppHPToolKit>
 )
 
-set(BHCPPHP_TOOLKIT_PUBLIC_HEADERS
-    include/BHCppHPToolKit.hpp
-)
-
-set(BHCPPHP_TOOLKIT_SOURCE_HEADERS
-    Foundations/MathBits.hpp
-    HPContainer/PooledHashList.hpp
-    HPContainer/PooledLinkedHashList.hpp
-    HPContainer/PooledHashMap.hpp
-    HPContainer/PooledList.hpp
-    HPContainer/PooledMap.hpp
-    HPContainer/PooledVector.hpp
-    HPContainer/SegVector.hpp
-    HPContainer/RWRingQueue.hpp
-    Memory/BlockMemPool.hpp
-    Memory/SegmentedObjectPool.hpp
-    MultiPlatforms/PlatformMemory.hpp
-    MultiPlatforms/PlatformThread.hpp
-    MultiThreadAndMutex/BHSync.hpp
-)
-
-install(
-    TARGETS BHCppHPToolKit
-    EXPORT BHCppHPToolKitTargets
-)
-
-install(
-    FILES ${BHCPPHP_TOOLKIT_PUBLIC_HEADERS}
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
-
-install(
-    FILES LICENSE
-    DESTINATION ${CMAKE_INSTALL_DATADIR}/${PROJECT_NAME}
-)
-
-install(
-    DIRECTORY Foundations HPContainer Memory MultiPlatforms MultiThreadAndMutex
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    FILES_MATCHING PATTERN "*.hpp"
-)
+install(TARGETS BHCppHPToolKit EXPORT BHCppHPToolKitTargets)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(NOT VCPKG_TARGET_TRIPLET)
+    install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/${PROJECT_NAME})
+endif()
 
 write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/BHCppHPToolKitConfigVersion.cmake"
@@ -90,3 +57,11 @@ install(
     NAMESPACE BHCppHPToolKit::
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BHCppHPToolKit"
 )
+
+option(BHCPPHP_TOOLKIT_TESTS "Build toolkit tests" OFF)
+if(BHCPPHP_TOOLKIT_TESTS)
+    enable_testing()
+    add_executable(toolkit-test tests/main.cpp tests/shared.cpp)
+    target_link_libraries(toolkit-test PRIVATE BHCppHPToolKit::BHCppHPToolKit)
+    add_test(NAME toolkit-test COMMAND toolkit-test)
+endif()

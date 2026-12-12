@@ -25,14 +25,16 @@ public:
     using mapped_type = T;
     using value_type = std::pair<Key, T>;
     using size_type = std::size_t;
-    using list_type = PooledList<value_type>;
+    using list_type = PooledList<value_type, true>;
     using node_type = typename list_type::LinkedListNode;
 
     PooledLinkedHashList() = default;
+    explicit PooledLinkedHashList(BlockMemPool& pool) : _list(pool), _index(pool) {}
     ~PooledLinkedHashList() = default;
 
     bool empty() const noexcept { return _list.empty(); }
     size_type size() const noexcept { return _list.size(); }
+    void reserve(size_type count) { _index.reserve(count); }
 
     bool contains(const key_type& key) const {
         return _index.find(key) != _index.cend();
@@ -126,6 +128,13 @@ public:
         return relocate_node(key, false);
     }
 
+    mapped_type* find_and_touch(const key_type& key) {
+        auto it = _index.find(key);
+        if (it == _index.end()) return nullptr;
+        _list.move_to_front(it->second);
+        return &it->second->value.second;
+    }
+
     bool touch(const key_type& key) {
         return move_to_front(key);
     }
@@ -197,9 +206,9 @@ private:
             node_type* node = it->second;
             node->value.second = std::forward<ValueArg>(value);
             if (toFront) {
-                relocate_existing_node(it->first, node, true);
+                _list.move_to_front(node);
             } else {
-                relocate_existing_node(it->first, node, false);
+                _list.move_to_back(node);
             }
             return {&(it->second->value.second), false};
         }
@@ -223,14 +232,16 @@ private:
     node_type* append_new_node(KeyArg&& key, ValueArg&& value, bool toFront) {
         if (toFront) {
             _list.push_front(std::forward<KeyArg>(key), std::forward<ValueArg>(value));
-            node_type* node = _list.nodeAt(0);
-            _index[node->value.first] = node;
-            return node;
+        } else {
+            _list.push_back(std::forward<KeyArg>(key), std::forward<ValueArg>(value));
         }
-
-        _list.push_back(std::forward<KeyArg>(key), std::forward<ValueArg>(value));
-        node_type* node = _list.nodeAt(_list.size() - 1);
-        _index[node->value.first] = node;
+        auto* node = toFront ? _list.front_node() : _list.back_node();
+        try {
+            _index.try_emplace(node->value.first, node);
+        } catch (...) {
+            _list.erase(node);
+            throw;
+        }
         return node;
     }
 
@@ -239,35 +250,9 @@ private:
         if (it == _index.end()) {
             return false;
         }
-        relocate_existing_node(it->first, it->second, toFront);
+        if (toFront) _list.move_to_front(it->second);
+        else _list.move_to_back(it->second);
         return true;
-    }
-
-    void relocate_existing_node(const key_type& key, node_type* node, bool toFront) {
-        if (node == nullptr) {
-            return;
-        }
-
-        if (toFront && node == _list.nodeAt(0)) {
-            return;
-        }
-        if (!toFront && node == _list.nodeAt(_list.size() - 1)) {
-            return;
-        }
-
-        value_type movedValue(std::move(node->value.first), std::move(node->value.second));
-        _list.erase(node);
-
-        node_type* newNode = nullptr;
-        if (toFront) {
-            _list.push_front(std::move(movedValue.first), std::move(movedValue.second));
-            newNode = _list.nodeAt(0);
-        } else {
-            _list.push_back(std::move(movedValue.first), std::move(movedValue.second));
-            newNode = _list.nodeAt(_list.size() - 1);
-        }
-
-        _index[key] = newNode;
     }
 
 private:

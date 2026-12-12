@@ -9,11 +9,5 @@ add_executable(
     "${REPO_ROOT}/examples/find_package/main.cpp"
 )
 
-target_compile_features(bhcpphptoolkit_vscode_example PRIVATE cxx_std_17)
-
-target_include_directories(
-    bhcpphptoolkit_vscode_example
-    PRIVATE
-        "${REPO_ROOT}"
-        "${REPO_ROOT}/include"
-)
+add_subdirectory("${REPO_ROOT}" toolkit)
+target_link_libraries(bhcpphptoolkit_vscode_example PRIVATE BHCppHPToolKit::BHCppHPToolKit)
