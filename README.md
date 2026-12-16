@@ -94,13 +94,29 @@ local.deallocate(another);
 
 `recycle` calls `reset()` before destruction. Explicit `deallocate` invokes the destructor directly. Stop using a pointer after recycling it. Use the factories below for automatic cleanup.
 
-## 独占、共享与弱引用
+## 池化智能指针：独占、共享与弱引用
 
-**Unique, shared and weak ownership**
+**Pooled smart pointers: unique, shared and weak ownership**
 
-`make_segmented_unique` 返回带池化删除器的独占指针，移动即可移交所有权。`make_segmented_shared` 返回标准 `std::shared_ptr`。最后一个强引用释放时对象析构，最后一个弱引用释放后控制块槽位才能复用。
+池化智能指针把槽位归还交给指针生命周期管理，不需要手动 `delete` 或 `recycle`。对象从按类型管理的 `SegmentedObjectPool<T>` 取得槽位，最后一个所有者释放后对象销毁并可被后续分配复用。根据所有权需求选择：
 
-`make_segmented_unique` returns a unique pointer with a pooled deleter. Move it to transfer ownership. `make_segmented_shared` returns a standard `std::shared_ptr`. The object dies with the last strong owner. The control block slot becomes reusable when the last weak owner releases it.
+- `make_segmented_unique<T>`：独占所有权，返回带池化删除器的 `SegmentedUniquePtr<T>`，只能移动。
+- `make_segmented_shared<T>`：标准 `std::shared_ptr<T>`，支持 `std::weak_ptr<T>`；对象与控制块一起池化分配。
+- `RefCountedPooledObject<T>` 配合 `PooledSharedPtr<T>`：侵入式引用计数，计数保存在对象内部，不提供弱引用。
+
+Pooled smart pointers return slots to the per-type `SegmentedObjectPool<T>` through ownership lifetime instead of manual `delete` or `recycle`. The object is destroyed and its slot becomes reusable when the last owner releases it. Choose based on ownership needs:
+
+- `make_segmented_unique<T>`: unique ownership; returns a move-only `SegmentedUniquePtr<T>` with a pooled deleter.
+- `make_segmented_shared<T>`: standard `std::shared_ptr<T>` with `std::weak_ptr<T>` support; object and control block are allocated together from the pool.
+- `RefCountedPooledObject<T>` with `PooledSharedPtr<T>`: intrusive reference counting stored inside the object; no weak pointers.
+
+### 独占指针与标准共享指针
+
+**Unique pointers and standard shared pointers**
+
+`make_segmented_unique` 返回带池化删除器的独占指针，移动即可移交所有权，适合函数返回值、容器和明确单一所有者的场景；最后一个所有者析构或 `reset()` 时对象销毁并归还槽位。`make_segmented_shared` 返回标准 `shared_ptr`，可正常使用 `weak_ptr::lock()`、`expired()` 等接口；最后一个强引用释放时对象析构，最后一个弱引用释放后控制块槽位才能复用。池化分配的槽位和执行引用计数操作是线程安全的，可以把 `shared_ptr` 按值传入工作线程；但被共享对象内部字段的并发访问仍需调用方同步。
+
+`make_segmented_unique` returns a unique pointer with a pooled deleter; moving transfers ownership. It fits return values, containers and single-owner state, and destroys the object and returns its slot on `reset()` or destruction. `make_segmented_shared` returns a standard `shared_ptr`, so `weak_ptr::lock()` and `expired()` work as usual. The object dies with the last strong reference, while the control block slot is reused only after the last weak reference is released. Pool slot allocation and reference counting are thread-safe, so you can pass a `shared_ptr` by value to a worker thread; concurrent access to the shared object's fields still requires synchronization.
 
 ```cpp
 auto one = make_segmented_unique<std::string>("body");
@@ -115,13 +131,17 @@ if (!observer.expired()) return 3;
 observer.reset();
 ```
 
-### 侵入式计数
+不要用 `get()` 返回的裸指针重新构造另一个所有者，也不要对池化指针对应的对象调用 `delete`。`weak_ptr` 只延长控制块槽位寿命，不阻止对象析构；使用前通过 `lock()` 取得临时强引用再访问对象。
 
-**Intrusive reference counting**
+Never construct another owner from the raw pointer returned by `get()`, and never call `delete` on an object owned by these pointers. A `weak_ptr` keeps the control-block slot alive but does not keep the object alive; call `lock()` to obtain a temporary strong owner before accessing the object.
 
-若类型继承 `RefCountedPooledObject<T>`，引用计数保存在对象内部。已有所有者时才可调用 `shared_from_this()`。需要弱引用时使用上面的标准共享指针。
+### 侵入式引用计数与 PooledSharedPtr
 
-Derive from `RefCountedPooledObject<T>` to store the reference count inside the object. Call `shared_from_this()` only after ownership has been established. Use the standard shared factory above for weak references.
+**Intrusive reference counting and PooledSharedPtr**
+
+若类型继承 `RefCountedPooledObject<T>`，引用计数保存在对象内部，可省去标准共享指针的独立控制块。单线程创建使用 `T::make_shared(args...)` 或 `make_pooled_shared<T>(args...)`，多线程并发创建使用 `T::atomic_make_shared(args...)` 或 `atomic_make_pooled_shared<T>(args...)`。只有对象已建立所有者后才能调用 `shared_from_this()`；不要在构造函数中调用。需要弱引用或与标准库 `shared_ptr` 互操作时使用上面的 `make_segmented_shared`。
+
+Derive from `RefCountedPooledObject<T>` to store the reference count inside the object and avoid a separate standard control block. Create on one thread with `T::make_shared(args...)` or `make_pooled_shared<T>(args...)`, and for concurrent allocation use `T::atomic_make_shared(args...)` or `atomic_make_pooled_shared<T>(args...)`. Call `shared_from_this()` only after ownership has been established, never from the constructor. Use `make_segmented_shared` above when you need weak references or interoperability with standard `shared_ptr`.
 
 ```cpp
 struct Message : RefCountedPooledObject<Message> {
@@ -134,6 +154,10 @@ auto alias = msg->shared_from_this();
 msg.reset();
 if (alias->id != 42) return 4;
 ```
+
+`PooledSharedPtr` 复制时增加引用计数，移动时转移所有权，`reset()` 释放一个引用；可用 `use_count()` 和 `unique()` 查询当前计数。最后一个引用释放时自动调用对象的 `reset()` 并归还槽位，不能手动 `delete`、`recycle` 或再次回收同一对象。`adopt()` 不会增加引用计数，仅供工厂和 `shared_from_this()` 内部路径使用；业务代码应始终通过工厂或 `shared_from_this()` 获取指针。`PooledSharedPtr` 的引用计数和槽位回收是原子操作，可把指针按值传入工作线程；多个线程同时修改同一个 `PooledSharedPtr` 变量时仍需外部同步。侵入式指针没有弱引用，且不直接兼容 `std::shared_ptr` 的弱引用语义。
+
+`PooledSharedPtr` increments the count on copy, transfers ownership on move, and releases one reference on `reset()`; `use_count()` and `unique()` report the current count. When the last reference is released, the object's `reset()` runs and its slot returns to the pool; never call `delete`, `recycle`, or reclaim the same object again. `adopt()` does not add a reference and is intended only for the factory and `shared_from_this()` paths; application code should obtain pointers from the factories or `shared_from_this()`. Reference counting and slot recycling are atomic, so the pointer may be captured by value in worker threads; mutating the same `PooledSharedPtr` variable from multiple threads still requires external synchronization. Intrusive pointers have no weak-reference support and are not drop-in compatible with `std::shared_ptr` weak ownership.
 
 ## 容器与缓存
 
@@ -176,6 +200,10 @@ if (!queue.try_pop(value)) return 5;
 
 **Worker threads and synchronization**
 
+`BHGCD::BHGCDController` 管理固定数量的工作线程。构造参数为线程数和 `BHGCD::ThreadPriority`（`UI`、`High`、`Normal`、`Background`，具体效果由平台实现决定）。请使用正数线程数；默认值取自 `std::thread::hardware_concurrency()`，可能为 0。`enqueue` 可在任意线程调用，任务会被复制入队并由工作线程并发执行，普通任务之间不保证执行顺序。
+
+`BHGCD::BHGCDController` owns a fixed set of worker threads. The constructor takes the thread count and a `BHGCD::ThreadPriority` (`UI`, `High`, `Normal`, `Background`; the effect is platform-specific). Choose a positive count; the default comes from `std::thread::hardware_concurrency()` and may be 0. `enqueue` may be called from any thread. Tasks are copied into the queue and run concurrently; no ordering is guaranteed between normal tasks.
+
 下面将共享指针 `alias` 按值传给工作线程，通过 `future` 取得结果或异常。使用正数线程数，先等任务完成，再销毁线程池。析构时未执行的任务可能被丢弃。
 
 Pass the shared pointer `alias` by value and collect the result or exception through a future. Choose a positive worker count and wait for completion before destroying the pool. Shutdown can discard pending work.
@@ -193,6 +221,14 @@ workers.enqueue([alias, &done] {
 });
 if (result.get() != 43) return 6;
 ```
+
+`enqueue` 接受可复制的无参任务，lambda 的捕获也必须可复制；需要传递仅移动对象时，可先放进 `std::shared_ptr` 再按值捕获。任务抛出的异常会在线程池内被捕获并输出到标准错误，不会终止进程；示例仍在任务内用 `try/catch` 将结果或异常交给 `promise`，便于调用方区分成功和失败。跨线程共享数据时按值捕获共享所有权，不要依赖在任务结束前可能失效的栈上引用。
+
+`enqueue` takes a copyable zero-argument task, and lambda captures must also be copyable; wrap move-only state in a `std::shared_ptr` and capture that by value. Exceptions thrown by a task are caught by the pool and written to standard error instead of terminating the process; the example still catches inside the task and forwards the result or exception through a promise so the caller can distinguish success from failure. Capture shared ownership by value instead of relying on stack references that may expire before the task finishes.
+
+析构函数会通知工作线程退出并等待它们结束，尚未开始的任务可能被丢弃。调用方应先等待所需任务完成（例如 `future.get()`）再销毁控制器；不要在任务内销毁所属控制器或阻塞等待同一线程池中的任务，否则可能自我阻塞或耗尽全部工作线程。
+
+The destructor signals workers to exit and joins them; queued tasks that have not started may be discarded. Wait for the work you need (for example `future.get()`) before destroying the controller. Never destroy the owning controller from inside a task, and avoid blocking a worker while waiting for another task on the same pool, which can deadlock or starve all workers.
 
 池的锁只保护分配操作。用 `SmartLock::Guard` 保护共享数据，读写分离用 `RWSmartLock`，同一线程需要重复加锁时用 `RecursiveSmartLock`。`AtomicSemaphore` 可通过 `release()` 通知等待 `acquire()` 的线程。
 
@@ -214,17 +250,62 @@ int snapshot = published;
 rw.readUnlock();
 ```
 
-### 任务组与屏障
+### 屏障任务
 
-**Task groups and barriers**
+**Barrier tasks**
 
-用 `workers.getGroupId()` 取得非负组号，调用 `enqueueGroup(id, task)` 添加任务。通过 `setCallbackForGroup(id, callback, false)` 注册完成回调，再调用 `fireGroup(id)` 启动非空组。回调中不要重新进入同一控制器的组操作。
+`enqueueBarrier(task)` 提交一个屏障任务。工作线程取出屏障任务后会等待屏障之前已经出队的普通任务全部结束，并在屏障运行期间暂停其他工作线程取出后续任务；屏障完成后后续任务继续执行。需要确认屏障完成时，仍使用上面的 `promise`/`future` 方式。
 
-Obtain a nonnegative ID with `workers.getGroupId()` and add tasks with `enqueueGroup(id, task)`. Register completion with `setCallbackForGroup(id, callback, false)`, then start the nonempty group with `fireGroup(id)`. Avoid re-entering group operations on the same controller from the callback.
+Submit a barrier task with `enqueueBarrier(task)`. After taking the barrier task, a worker waits for all previously dequeued normal tasks to finish and pauses other workers from taking subsequent tasks while the barrier runs; later tasks resume after the barrier completes. Use the promise/future pattern above to confirm completion.
 
-`enqueueBarrier(task)` 用于提交屏障任务。需要确认结果时使用上面的 future 示例。全局工作队列默认关闭，启用时为所有编译单元统一定义 `BH_ENABLE_GLOBAL_QUEUES`。
+```cpp
+std::promise<int> atBarrier;
+auto barrierReached = atBarrier.get_future();
+workers.enqueueBarrier([&atBarrier] { atBarrier.set_value(7); });
+if (barrierReached.get() != 7) return 7;
+```
 
-Submit a barrier task with `enqueueBarrier(task)`. Use the future pattern above to confirm completion. Global queues are off by default. To enable them, define `BH_ENABLE_GLOBAL_QUEUES` consistently across translation units.
+不要在屏障任务内部阻塞等待后续普通任务完成，否则后续任务无法被取出，会形成死锁。需要严格顺序时，显式等待前置任务的 `future` 或使用计数器同步进一步确认结果。
+
+Do not block inside a barrier task waiting for later normal tasks: later tasks cannot be dequeued until the barrier finishes, which would deadlock. For strict ordering, also wait on earlier tasks’ futures or synchronize with a counter.
+
+### 任务组
+
+**Task groups**
+
+用 `workers.getGroupId()` 取得非负组号（返回负数表示失败，不要使用），再调用 `enqueueGroup(id, task)` 添加任务。组任务在调用 `fireGroup(id)` 之前暂存，不会占用工作线程；调用 `fireGroup(id)` 后进入工作队列执行。完成回调通过 `setCallbackForGroup(id, callback, false)` 注册，再单独调用 `fireGroup(id)` 启动；也可以使用默认的 `fireInstantly=true` 在注册回调时自动触发组任务。
+
+Obtain a nonnegative group ID with `workers.getGroupId()` (do not use a negative result) and add tasks with `enqueueGroup(id, task)`. Group tasks are staged until `fireGroup(id)` is called, without occupying workers; they enter the work queue after `fireGroup(id)`. Register the completion callback with `setCallbackForGroup(id, callback, false)`, then call `fireGroup(id)` separately; the default `fireInstantly=true` may also fire the group when the callback is registered.
+
+回调在最后一个组任务结束后执行；当前实现回调在锁外运行，但仍不要在回调中递归操作同一个组，以免逻辑混乱。析构时会丢弃尚未触发或尚未执行的组任务。对可靠性要求较高的批量汇总，也可直接使用普通任务配合 `future` 或原子计数完成。
+
+The callback runs after the last group task finishes; it runs outside the controller lock, but avoid recursively operating on the same group from the callback. Destruction discards group tasks that were not fired or not executed yet. For reliable aggregation, you can also use normal tasks with futures or an atomic counter.
+
+```cpp
+int group = workers.getGroupId();
+if (group < 0) return 8;
+std::promise<int> groupDone;
+auto groupResult = groupDone.get_future();
+workers.enqueueGroup(group, [alias] { (void)alias->id; });
+workers.setCallbackForGroup(group, [&groupDone] { groupDone.set_value(1); }, false);
+if (!workers.fireGroup(group)) return 9;
+if (groupResult.get() != 1) return 9;
+```
+
+### 全局工作队列
+
+**Global queues**
+
+全局工作队列默认关闭。若要启用，需在所有编译单元首次包含 `<BHCppHPToolKit.hpp>` 之前统一定义 `BH_ENABLE_GLOBAL_QUEUES`（推荐通过 CMake 的 `target_compile_definitions` 设置）；`BH_DISABLE_GLOBAL_QUEUES` 优先于启用宏。启用后会在静态初始化阶段创建 `BHGCD::queues` 的四组全局控制器（`ui`、`high`、`normal`、`background`），可以直接提交任务。下面这段代码应放在源文件顶部，不能插在 `main()` 内。
+
+Global worker queues are off by default. To enable them, define `BH_ENABLE_GLOBAL_QUEUES` consistently before the first inclusion of `<BHCppHPToolKit.hpp>` in every translation unit (setting it with CMake `target_compile_definitions` is recommended). `BH_DISABLE_GLOBAL_QUEUES` takes precedence. When enabled, `BHGCD::queues` creates four global controllers (`ui`, `high`, `normal`, `background`) during static initialization, which you can submit to directly. Place the following at the top of a translation unit, not inside `main()`.
+
+```cpp
+#define BH_ENABLE_GLOBAL_QUEUES
+#include <BHCppHPToolKit.hpp>
+
+BHGCD::queues.normal.enqueue([] { /* work */ });
+```
 
 ## 平台与对齐工具
 
