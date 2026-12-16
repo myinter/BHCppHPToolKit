@@ -9,7 +9,7 @@
  *   - RWSmartLock       : 高性能读写互斥自旋锁，支持自动让出 CPU / 休眠
  *   - RecursiveSmartLock: 支持同线程递归锁，不阻塞自身
  *   - AtomicSemaphore   : 原子信号量，多线程同步控制
- *   - BHGCDController   : 基于 SmartLock + atomic 的队列任务式线程池管理器
+ *   - BHGCDController   : 基于 SmartLock、原子变量与原子等待的队列任务式线程池管理器
  *                         支持 barrier 任务和普通任务的有序执行
  *                         借鉴了 MacOS/iOS GCD 的设计思想
  *
@@ -37,12 +37,12 @@
 #include <atomic>
 #include <thread>
 #include <vector>
-#include <queue>
+#include <deque>
 #include <functional>
 #include <chrono>
 #include <iostream>
 #include "BHLocks.hpp"
-#include "../HPContainer/PooledHashMap.hpp"
+#include <unordered_map>
 #include <unordered_set>
 #include <random>
 
@@ -65,15 +65,17 @@ private:
 public:
     explicit AtomicSemaphore(int init = 0,
                              uint32_t maxRepeat = 3,
-                             uint32_t maxYield = 3) :count(init),_maxRepeatCount(maxRepeat),_maxYieldCount(maxYield),_sleepMicroseconds(3) {}  // 构造函数 / Constructor
+                             uint32_t maxYield = 3) :count(init),_sleepMicroseconds(3),_maxRepeatCount(maxRepeat),_maxYieldCount(maxYield) {}  // 构造函数 / Constructor
 
     // 释放n个资源 / Release n resources
     void release(int n = 1) {
+        if (n <= 0) return;
         count.fetch_add(n, std::memory_order_release);
     }
 
     // 获取资源 / Acquire resource
     void acquire(int n = 1) {
+        if (n <= 0) return;
 
         uint32_t repeatCount = 0,yieldCount = 0,actualSleepMicroseconds = 0;
 
@@ -81,7 +83,7 @@ public:
             // 读取当前计数 / Load current count
 
             int expected = count.load(std::memory_order_acquire);
-            if (expected > 0 && count.compare_exchange_weak(expected, expected - n,
+            if (expected >= n && count.compare_exchange_weak(expected, expected - n,
                                                           std::memory_order_acq_rel)) {
                 // 尝试减n成功则返回 / Try decrement and return if successful
                 // 清空等待计数计数 / Clear count for waiting
@@ -93,7 +95,7 @@ public:
                 continue;
             }
 
-            if (yieldCount < _maxRepeatCount) {
+            if (yieldCount < _maxYieldCount) {
                 yieldCount++;
                 std::this_thread::yield();  // 失败则让出CPU / Yield CPU
                 continue;
@@ -106,6 +108,46 @@ public:
         }
     }
 
+    // 非阻塞尝试获取资源 / Try to acquire resources without blocking.
+    bool try_acquire(int n = 1) {
+        if (n <= 0) return false;
+        int expected = count.load(std::memory_order_acquire);
+        while (expected >= n) {
+            if (count.compare_exchange_weak(expected, expected - n,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 在超时时间内等待资源，使用自适应休眠避免长时间忙等。
+    // Wait for resources up to the timeout, sleeping with backoff while idle.
+    bool try_acquire_for(std::chrono::nanoseconds timeout) {
+        if (timeout.count() <= 0) return try_acquire();
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        auto sleepMicroseconds = std::chrono::microseconds(200);
+        for (;;) {
+            if (try_acquire()) return true;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+            auto slice = remaining < sleepMicroseconds ? remaining : sleepMicroseconds;
+            if (slice.count() > 0) {
+                std::this_thread::sleep_for(slice);
+            }
+            if (sleepMicroseconds < std::chrono::microseconds(10000)) {
+                sleepMicroseconds *= 2;
+            }
+        }
+    }
+
+    template <typename Rep, typename Period>
+    bool try_acquire_for(const std::chrono::duration<Rep, Period>& timeout) {
+        return try_acquire_for(std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
+    }
+
 };
 
 // ================= ThreadPriority 线程优先级枚举 =================
@@ -116,7 +158,7 @@ inline void setThreadPriority(std::thread &t, ThreadPriority p) {
     multi_platforms::setThreadPriority(t, p);
 }
 
-// ================= BHGCDController 线程池 with non-blocking Barrier =================
+// ================= BHGCDController 线程池 with barrier and task groups =================
 
 namespace BHGCD {
 
@@ -130,117 +172,132 @@ class BHGCDController {
 public:
     explicit BHGCDController(size_t threadCount = std::thread::hardware_concurrency(),
                              ThreadPriority priority = ThreadPriority::Normal)
-        : stopFlag(false),
-          barrierActive(false),
-          poolPriority(priority) {
-        startThreads(threadCount);
+        : poolPriority(priority) {
+        try {
+            startThreads(threadCount);
+        } catch (...) {
+            stop(); // Join any workers created before a thread allocation failure.
+            throw;
+        }
     }
 
     ~BHGCDController() { stop(); }
 
+    BHGCDController(const BHGCDController&) = delete;
+    BHGCDController& operator=(const BHGCDController&) = delete;
+
     // 普通任务
     void enqueue(const std::function<void()>& func) {
-        TaskItem task{-1,std::move(func), false};
-        _tasksLock.lock();
-        _tasksQ.emplace(task);
-        _tasksLock.unlock();
-        _tasksSem.release();
+        {
+            SmartLock::Guard guard(_lock);
+            if (_stopping) return;
+            _tasksQ.push_back(TaskItem{-1, func, false});
+            _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        _taskEpoch.notify_one();
     }
 
     // barrier 任务
     void enqueueBarrier(const std::function<void()>& func) {
-        TaskItem task{-1,std::move(func), true};
-        _tasksLock.lock();
-        _tasksQ.emplace(task);
-        _tasksLock.unlock();
-        _tasksSem.release();
+        {
+            SmartLock::Guard guard(_lock);
+            if (_stopping) return;
+            _tasksQ.push_back(TaskItem{-1, func, true});
+            _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        _taskEpoch.notify_one();
     }
 
     // 派发组任务
     int getGroupId() {
+        SmartLock::Guard guard(_lock);
         // 随机生成一个groupId
-        _groupOptLock.lock();
-
         int groupId = randomInt();
-
         size_t repeatCount = 0;
         while (_existGroups.count(groupId)) {
             groupId = randomInt();
             repeatCount++;
             if (repeatCount > 100) {
                 // 获取groupId 失败
-                _groupOptLock.unlock();
                 return -1;
             }
         }
-
         // 添加一个存在的group
         _existGroups.insert(groupId);
-
-        _groupOptLock.unlock();
         return groupId;
     }
 
     // 将一个任务添加到一个组
-    void enqueueGroup(int groupId,const std::function<void()>& func) {
-
-        _groupOptLock.lock();
-
-        if (_existGroups.count(groupId) == 0) {
-            // 不存在的groupId，作为普通任务入队。
-            enqueue(func);
-            _groupOptLock.unlock();
-            return;
+    void enqueueGroup(int groupId, const std::function<void()>& func) {
+        bool wakeWorker = false;
+        {
+            SmartLock::Guard guard(_lock);
+            if (_stopping) return;
+            if (_existGroups.count(groupId) == 0) {
+                // 不存在的groupId，作为普通任务入队。
+                _tasksQ.push_back(TaskItem{-1, func, false});
+                _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+                wakeWorker = true;
+            } else if (_firedGroups.count(groupId) != 0) {
+                // 这个组已经处于活跃状态，不能继续添加组任务，只能作为普通任务入队。
+                _tasksQ.push_back(TaskItem{-1, func, false});
+                _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+                wakeWorker = true;
+            } else {
+                // 暂存组任务，等待 fireGroup 后再进入工作队列。
+                _pendingGroupTasks[groupId].push_back(func);
+                ++_groupTaskCounts[groupId];
+            }
         }
-
-        if (_activeGroups.find(groupId) != _activeGroups.end()) {
-            // 这个组处于活跃状态，已经在进行执行，不能入队，只能作为普通任务入队
-            enqueue(func);
-            _groupOptLock.unlock();
-            return;
-        }
-
-        // 增加一个组的活跃任务数量
-        _groupActiveTaskCount[groupId]++;
-
-        _groupOptLock.unlock();
-
-        // 添加组任务
-        TaskItem task{groupId, std::move(func), false};
-        _tasksLock.lock();
-        _tasksQ.emplace(task);
-        _tasksLock.unlock();
-        _tasksSem.release();
+        if (wakeWorker) _taskEpoch.notify_one();
     }
 
     // 设置某一个组任务，完成后的回调
     void setCallbackForGroup(int groupId,
-                             const std::function<void()>& func ,
+                             const std::function<void()>& func,
                              bool fireInstantly = true) {
-        _groupOptLock.lock();
-        if (_existGroups.find(groupId) != _existGroups.end()) {
-            // 已经添加了group对应的任务，申请过groupId。
-            _groupIdCallback[groupId] = std::move(func);
-            if (fireInstantly && _groupActiveTaskCount[groupId] > 0) {
-                // 让这个任务跑起来。
-                fireGroup(groupId);
+        bool trigger = false;
+        {
+            SmartLock::Guard guard(_lock);
+            if (_existGroups.count(groupId) != 0) {
+                // 已经添加了group对应的任务，申请过groupId。
+                _groupIdCallback[groupId] = func;
+                auto countIt = _groupTaskCounts.find(groupId);
+                if (fireInstantly && countIt != _groupTaskCounts.end() && countIt->second > 0) {
+                    trigger = true;
+                }
             }
         }
-        _groupOptLock.unlock();
-
+        // 锁外触发，避免重入组锁。
+        if (trigger) fireGroup(groupId);
     }
 
     // 触发一个组任务开始工作
     bool fireGroup(int groupId) {
-        _groupOptLock.lock();
-        if (_groupActiveTaskCount[groupId] > 0) {
-            // 已经添加了group对应的任务。将当前groupId 设置为活跃，可以执行。
-            _activeGroups.insert(groupId);
-            _groupOptLock.unlock();
-            return true;
+        bool active = false;
+        bool wakeWorkers = false;
+        {
+            SmartLock::Guard guard(_lock);
+            if (_stopping) return false;
+            auto countIt = _groupTaskCounts.find(groupId);
+            if (countIt == _groupTaskCounts.end() || countIt->second == 0) {
+                return false;
+            }
+            active = true;
+            if (_firedGroups.insert(groupId).second) {
+                auto pending = _pendingGroupTasks.find(groupId);
+                if (pending != _pendingGroupTasks.end()) {
+                    for (auto& task : pending->second) {
+                        _tasksQ.push_back(TaskItem{groupId, std::move(task), false});
+                    }
+                    _pendingGroupTasks.erase(pending);
+                    _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+                    wakeWorkers = true;
+                }
+            }
         }
-        _groupOptLock.unlock();
-        return false;
+        if (wakeWorkers) _taskEpoch.notify_all();
+        return active;
     }
 
 private:
@@ -248,33 +305,44 @@ private:
         TaskItem() : groupID(-1), isBarrier(false) {}
         TaskItem(int gid, const std::function<void()>& fn, bool barrier)
             : groupID(gid), func(fn), isBarrier(barrier) {}
+        TaskItem(int gid, std::function<void()>&& fn, bool barrier)
+            : groupID(gid), func(std::move(fn)), isBarrier(barrier) {}
 
         int groupID;
         std::function<void()> func;
         bool isBarrier;
     };
 
-    SmartLock _groupOptLock;
-    BlockMemPool _groupPool;
-    PooledHashMap<int, std::function<void()>> _groupIdCallback{_groupPool};
-    PooledHashMap<int, uint32_t> _groupActiveTaskCount{_groupPool};
+    SmartLock _lock;
+    // 只负责唤醒等待线程；共享状态的可见性由 _lock 的 acquire/release 保证。
+    std::atomic<std::uint64_t> _taskEpoch{0};
+    std::atomic<std::uint64_t> _normalDoneEpoch{0};
+    std::deque<TaskItem> _tasksQ;
+    bool _stopping = false;
+    bool _barrierActive = false;
+    std::size_t _activeNormal = 0;
+    std::unordered_map<int, std::function<void()>> _groupIdCallback;
+    std::unordered_map<int, uint32_t> _groupTaskCounts;
+    std::unordered_map<int, std::vector<std::function<void()>>> _pendingGroupTasks;
     std::unordered_set<int> _existGroups;
-    std::unordered_set<int> _activeGroups;
-
+    std::unordered_set<int> _firedGroups;
     std::vector<std::thread> threads;
-    SmartLock _tasksLock;
-    std::atomic<bool> stopFlag;
-
-    std::queue<TaskItem> _tasksQ;
-    std::atomic<bool> barrierActive;  // barrier 正在执行
-    std::atomic<int> normalTaskCount;  // normal task 正在执行
-
-    // 用于workers 获取任务的信号量 / Semaphore used by workers to obtain tasks
-    AtomicSemaphore _tasksSem;
-
     const ThreadPriority poolPriority;
 
+    static void runTaskSafely(const std::function<void()>& func) {
+        if (!func) return;
+        try {
+            func();
+        } catch (const std::exception& error) {
+            std::cerr << "BHGCD::BHGCDController task failed: " << error.what() << '\n';
+        } catch (...) {
+            std::cerr << "BHGCD::BHGCDController task failed: unknown exception\n";
+        }
+    }
+
     void startThreads(size_t count) {
+        if (count == 0) count = 1;
+        threads.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             threads.emplace_back([this]() { workLoop(); });
             BHGCD::setThreadPriority(threads.back(), poolPriority);
@@ -282,135 +350,138 @@ private:
     }
 
     void stop() {
-        stopFlag.store(true);
-        _tasksSem.release((int)threads.size());
-        for (auto &t : threads)
+        {
+            SmartLock::Guard guard(_lock);
+            if (!_stopping) {
+                _stopping = true;
+            }
+            _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+            _normalDoneEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        _taskEpoch.notify_all();
+        _normalDoneEpoch.notify_all();
+        for (auto& t : threads) {
             if (t.joinable()) t.join();
+        }
         threads.clear();
     }
 
-    inline void excueteGroupTask(TaskItem &task) {
-
-        int groupId = task.groupID;
-        uint32_t yieldCount = 0;
-        int sleepMicroseconds = 3;
-
-        // 只有当前groupId 处于活跃状态才执行，否则一直阻塞。
-        while (_activeGroups.find(groupId) == _activeGroups.end()) {
-            if (yieldCount > 15) {
-                sleepMicroseconds = std::max(3,sleepMicroseconds);
-                sleepMicroseconds += sleepMicroseconds;
-                sleepMicroseconds = wrap20(sleepMicroseconds);
-                std::this_thread::sleep_for(std::chrono::microseconds(sleepMicroseconds));
-                yieldCount = 0;
-                continue;
-            }
-            std::this_thread::yield();
-            yieldCount++;
+    std::function<void()> finishGroupTask(int groupId) {
+        std::function<void()> callback;
+        SmartLock::Guard guard(_lock);
+        auto countIt = _groupTaskCounts.find(groupId);
+        if (countIt == _groupTaskCounts.end()) {
+            return callback;
         }
-
-        // 执行任务
-        task.func();
-
-        // 修改当前group的相关信息
-
-        _groupOptLock.lock();
-
-        _groupActiveTaskCount[groupId]--;
-
-        if (_groupActiveTaskCount[groupId] == 0) {
-            // 当前组的任务执行完毕的情况下。
-            // 执行当前组的回调
-            if (_groupIdCallback.find(groupId) != _groupIdCallback.end()) {
-                _groupIdCallback[groupId]();
-            }
-            // 清空当前任务的相关计数
-            eraseRecordForGroupId(groupId);
+        if (countIt->second > 0) {
+            --countIt->second;
         }
-
-        _groupOptLock.unlock();
+        if (countIt->second == 0) {
+            auto callbackIt = _groupIdCallback.find(groupId);
+            if (callbackIt != _groupIdCallback.end()) {
+                callback.swap(callbackIt->second);
+                _groupIdCallback.erase(callbackIt);
+            }
+            _groupTaskCounts.erase(countIt);
+            _existGroups.erase(groupId);
+            _firedGroups.erase(groupId);
+            _pendingGroupTasks.erase(groupId);
+        }
+        return callback;
     }
 
-    inline void eraseRecordForGroupId(int groupId) {
-        _groupActiveTaskCount.erase(groupId);
-        _groupIdCallback.erase(groupId);
-        _existGroups.erase(groupId);
-        _activeGroups.erase(groupId);
-    }
-
-#define WORKER_MAX_YIELD_COUNT 100
-    
     void workLoop() {
+        for (;;) {
+            TaskItem task;
+            bool barrier = false;
+            bool haveTask = false;
 
-        uint32_t yieldCount = 0, sleepMicrosecons = 0;
-
-        while (!stopFlag.load()) {
-
-            // 确保没有正在运行的格栅任务 Ensure there is no running barrier tasks
-
-            if (barrierActive.load(std::memory_order_acquire) == false) {
-
-                _tasksSem.acquire(); // 等待任务 Waiting for a task
-                if (stopFlag.load(std::memory_order_acquire)) {
-                    break;
-                }
-
-                _tasksLock.lock();
-                if (_tasksQ.empty()) {
-                    _tasksLock.unlock();
-                    if (stopFlag.load(std::memory_order_acquire)) {
+            // 等待可执行任务：没有屏障运行且队列非空，或者收到停机信号。
+            for (;;) {
+                std::uint64_t observed = 0;
+                {
+                    SmartLock::Guard guard(_lock);
+                    if (_stopping) return;
+                    if (!_barrierActive && !_tasksQ.empty()) {
+                        task = std::move(_tasksQ.front());
+                        _tasksQ.pop_front();
+                        if (task.isBarrier) {
+                            _barrierActive = true;
+                            barrier = true;
+                        } else {
+                            ++_activeNormal;
+                        }
+                        haveTask = true;
                         break;
                     }
-                    continue;
+                    observed = _taskEpoch.load(std::memory_order_relaxed);
                 }
+                _taskEpoch.wait(observed, std::memory_order_relaxed);
+            }
+            if (!haveTask) continue;
 
-                TaskItem &task = _tasksQ.front();
-                std::function<void()> taskFunc = std::move(task.func);
-                _tasksQ.pop();
-                _tasksLock.unlock();
-
-                // Reset yield count
-                yieldCount = 0;
-
-                // barrier / normal
-                if (task.isBarrier) {
-                    barrierActive.store(true); // 阻止其他线程取任务
-                    while (normalTaskCount.load(std::memory_order_acquire) != 0) {
-                        std::this_thread::yield();
+            if (barrier) {
+                // 等待屏障之前已经出队的普通任务全部完成。
+                bool stoppingEarly = false;
+                for (;;) {
+                    std::uint64_t observed = 0;
+                    bool ready = false;
+                    {
+                        SmartLock::Guard guard(_lock);
+                        if (_stopping) {
+                            stoppingEarly = true;
+                            ready = true;
+                        } else if (_activeNormal == 0) {
+                            ready = true;
+                        } else {
+                            observed = _normalDoneEpoch.load(std::memory_order_relaxed);
+                        }
                     }
-                    taskFunc(); // 立即执行 barrier
-                    barrierActive.store(false); // barrier 完成，允许其他任务继续
-                    continue;
-                } else {
-                    normalTaskCount.fetch_add(1, std::memory_order_release);
-                    if (task.groupID >= 0) {
-                        // 是一个组任务。
-                        excueteGroupTask(task);
-                    } else {
-                        taskFunc(); // 立即执行普通任务
+                    if (ready) break;
+                    _normalDoneEpoch.wait(observed, std::memory_order_relaxed);
+                }
+                if (stoppingEarly) {
+                    {
+                        SmartLock::Guard guard(_lock);
+                        _barrierActive = false;
+                        _taskEpoch.fetch_add(1, std::memory_order_relaxed);
                     }
-                    normalTaskCount.fetch_sub(1, std::memory_order_release);
-                    continue;
+                    _taskEpoch.notify_all();
+                    return;
                 }
-
-            } else {
-                if (yieldCount > WORKER_MAX_YIELD_COUNT) {
-                    // 没有执行任务的情况下，让出cpu次数太多，则进入休眠，避免浪费CPU资源
-                    // If the count of yield is too high without performing any tasks, the worker will enter sleep mode to avoid wasting CPU resources.
-                    sleepMicrosecons += 10;
-                    sleepMicrosecons = wrap8(sleepMicrosecons);
-                    std::this_thread::sleep_for(std::chrono::microseconds(sleepMicrosecons));
-                    continue;
+                runTaskSafely(task.func);
+                {
+                    SmartLock::Guard guard(_lock);
+                    _barrierActive = false;
+                    _taskEpoch.fetch_add(1, std::memory_order_relaxed);
                 }
-                yieldCount++;
-                std::this_thread::yield(); // 队列为空或 barrier 阻塞时让出 CPU / Yield the CPU when the queue is empty or the barrier is blocked.
+                _taskEpoch.notify_all();
+                continue;
             }
 
+            runTaskSafely(task.func);
+            std::function<void()> callback;
+            if (task.groupID >= 0) {
+                callback = finishGroupTask(task.groupID);
+            }
+            if (callback) {
+                runTaskSafely(callback);
+            }
+            bool wakeBarrier = false;
+            {
+                SmartLock::Guard guard(_lock);
+                if (_activeNormal > 0) {
+                    --_activeNormal;
+                    if (_activeNormal == 0) {
+                        _normalDoneEpoch.fetch_add(1, std::memory_order_relaxed);
+                        wakeBarrier = true;
+                    }
+                }
+            }
+            if (wakeBarrier) _normalDoneEpoch.notify_all();
         }
     }
-
 };
-
 // 默认全局控制器实例 / Default global controllers
 struct GlobalBHGCDControllers {
     BHGCDController ui{4, ThreadPriority::UI};

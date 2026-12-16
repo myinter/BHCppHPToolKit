@@ -147,29 +147,42 @@ public:
 // ================= RecursiveSmartLock 递归自旋锁 =================
 // 不会阻塞住进入触发上锁的线程 It will not block the thread that enters the critical section and triggers the locking mechanism.
 class RecursiveSmartLock : public SpinLockBase<RecursiveSmartLock> {
-    // 锁拥有者线程ID，用于避免同一个线程锁住自己 / Owner thread ID for avoiding a thread from block itself.
-    std::thread::id owner;
+    // 锁拥有者线程ID，使用原子访问避免线程间的数据竞争
+    // Owner thread ID; atomic access avoids data races between threads.
+    std::atomic<std::thread::id> owner{std::thread::id{}};
+    // 仅由当前持锁线程访问，锁通过 SpinLockBase 的 release/acquire 交接。
+    // Accessed only by the owning thread; ownership is handed over through SpinLockBase.
+    uint32_t recursionDepth = 0;
 public:
     // 继承构造函数 / Inherit constructor
     using SpinLockBase::SpinLockBase;
 
     void lock() {
-        // 当前线程ID / Current thread ID
-        std::thread::id this_id = std::this_thread::get_id();
-        // 如果当前线程已持有锁，则直接返回，避免当前线程被阻塞 / Return if already locked by this thread, avoiding current thread blocked.
-        if(owner == this_id)
+        const auto this_id = std::this_thread::get_id();
+        // 如果当前线程已持有锁，则增加递归计数，避免当前线程被阻塞
+        // Return immediately when the same thread already holds the lock.
+        if (owner.load(std::memory_order_acquire) == this_id) {
+            ++recursionDepth;
             return;
+        }
         // 自旋获取锁 / Spin to acquire lock
         spinLockLoop();
+        recursionDepth = 1;
         // 设置锁拥有者 / Set owner
-        owner = this_id;
+        owner.store(this_id, std::memory_order_release);
     }
 
     void unlock() {
-        if(owner == std::this_thread::get_id()) {  // 只有拥有者才能解锁 / Only owner can unlock
-            owner = std::thread::id();  // 清除锁拥有者 / Clear owner
-            SpinLockBase::unlock();  // 释放锁 / Unlock base
+        const auto this_id = std::this_thread::get_id();
+        // 只有拥有者才能解锁 / Only owner can unlock
+        if (owner.load(std::memory_order_acquire) != this_id) {
+            return;
         }
+        if (--recursionDepth > 0) {
+            return;
+        }
+        owner.store(std::thread::id{}, std::memory_order_release);
+        SpinLockBase::unlock();  // 释放锁 / Unlock base
     }
 };
 

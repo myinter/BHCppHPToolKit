@@ -55,7 +55,7 @@ public:
         }
     }
 
-    PooledVector(const PooledVector& other) {
+    PooledVector(const PooledVector& other) : _pool(other._pool) {
         reserve(other._size);
         for (const auto& value : other) {
             emplace_back(value);
@@ -83,6 +83,12 @@ public:
         }
 
         clear();
+        if (_pool != other._pool) {
+            _storage = {};
+            _data = nullptr;
+            _capacity = 0;
+        }
+        _pool = other._pool;
         reserve(other._size);
         for (const auto& value : other) {
             emplace_back(value);

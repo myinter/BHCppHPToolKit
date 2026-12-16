@@ -10,6 +10,17 @@ int main() {
     worker.join();
     if (!weak.expired()) return 2;
     weak.reset();
+    AtomicSemaphore done;
+    if (done.try_acquire() || done.try_acquire(0)) return 4;
+    done.release(2);
+    if (!done.try_acquire(2) || done.try_acquire()) return 5;
+    std::atomic<int> completed{0};
+    BHGCD::BHGCDController pool(2);
+    for (int i = 0; i < 64; ++i) pool.enqueue([&] { ++completed; });
+    pool.enqueueBarrier([&] {
+        if (completed == 64) done.release();
+    });
+    if (!done.try_acquire_for(std::chrono::seconds(5))) return 6;
     SmartLock lock;
     int count = 0;
     auto increment = [&] {

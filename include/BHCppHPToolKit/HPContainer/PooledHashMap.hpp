@@ -178,7 +178,8 @@ public:
     }
 
     PooledHashMap(const PooledHashMap& other)
-        : _hasher(other._hasher),
+        : _pool(other._pool),
+          _hasher(other._hasher),
           _equal(other._equal),
           _maxLoadFactor(other._maxLoadFactor) {
         rehash(other._bucketCount == 0 ? 8 : other._bucketCount);
@@ -213,6 +214,14 @@ public:
         }
 
         clear();
+        if (_pool != other._pool) {
+            _storage = {};
+            _entries = nullptr;
+            _bucketCount = 0;
+            _size = 0;
+            _erasedCount = 0;
+        }
+        _pool = other._pool;
         _hasher = other._hasher;
         _equal = other._equal;
         _maxLoadFactor = other._maxLoadFactor;
