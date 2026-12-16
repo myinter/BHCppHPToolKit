@@ -1,4 +1,9 @@
-get_filename_component(SOURCE_PATH "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+vcpkg_from_git(
+    OUT_SOURCE_PATH SOURCE_PATH
+    URL "https://github.com/myinter/BHCppHPToolKit.git"
+    REF "f404acb70534fe263e6469e6c81243e6f13838f6"
+    HEAD_REF main
+)
 vcpkg_cmake_configure(SOURCE_PATH "${SOURCE_PATH}")
 vcpkg_cmake_install()
 vcpkg_cmake_config_fixup(CONFIG_PATH lib/cmake/BHCppHPToolKit)
