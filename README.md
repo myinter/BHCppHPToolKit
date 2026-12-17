@@ -362,6 +362,502 @@ Global worker queues are off by default. To enable them, define `BH_ENABLE_GLOBA
 BHGCD::queues.normal.enqueue([] { /* work */ });
 ```
 
+### BHSync 示例集合
+
+**BHSync example collection**
+
+以下示例沿用 `BHSync.hpp` 的包含方式；在本库中可直接包含 `<BHCppHPToolKit.hpp>` 引入全部组件。使用 `BHGCD::queues` 全局队列的示例需要按上一节说明定义 `BH_ENABLE_GLOBAL_QUEUES`。
+
+The examples below keep the original `BHSync.hpp` include style; with this library you can include `<BHCppHPToolKit.hpp>` to bring in all components. Examples that use the `BHGCD::queues` global queues require `BH_ENABLE_GLOBAL_QUEUES` as described in the previous section.
+
+#### SmartLock 与 RecursiveSmartLock
+
+**SmartLock and RecursiveSmartLock**
+
+```cpp
+#include "BHSync.hpp"
+
+SmartLock lock;
+
+void criticalSection() {
+    lock.lock();   // 加锁 / lock
+    // 临界区操作 / critical section
+    lock.unlock(); // 解锁 / unlock
+}
+
+// 递归锁 / Recursive lock
+RecursiveSmartLock rlock;
+
+void recursiveFunction(int depth) {
+    rlock.lock();
+    if (depth > 0) recursiveFunction(depth - 1);
+    rlock.unlock();
+}
+```
+
+#### RWSmartLock 读写互斥
+
+**RWSmartLock read-write mutex**
+
+```cpp
+RWSmartLock rwLock;
+
+void readWriteLock() {
+
+    BHGCD::queues.ui.enqueue([&]() {
+
+        rwLock.readLock();
+        std::cout<<"读取任务 0"<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
+        std::cout<<"读取任务 0 完成"<<std::endl;
+        rwLock.readUnlock();
+
+    });
+
+    BHGCD::queues.ui.enqueue([&]() {
+        
+        rwLock.writeLock();
+        std::cout<<"写入任务 1"<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
+        std::cout<<"写入任务完成 1"<<std::endl;
+        rwLock.writeUnlock();
+
+    });
+    
+    BHGCD::queues.ui.enqueue([&]() {
+
+        rwLock.readLock();
+        std::cout<<"读取任务 1"<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 100));
+        std::cout<<"读取任务 1 完成"<<std::endl;
+        rwLock.readUnlock();
+
+    });
+
+    BHGCD::queues.ui.enqueue([&]() {
+        
+        rwLock.writeLock();
+        std::cout<<"写入任务 2 "<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
+        std::cout<<"写入任务完成 2 "<<std::endl;
+        rwLock.writeUnlock();
+
+    });
+
+    
+    BHGCD::queues.ui.enqueue([&]() {
+        
+        rwLock.writeLock();
+        std::cout<<"写入任务 K"<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
+        std::cout<<"写入任务完成 K "<<std::endl;
+        rwLock.writeUnlock();
+
+    });
+
+    BHGCD::queues.ui.enqueue([&]() {
+
+        rwLock.readLock();
+        std::cout<<"读取任务 S "<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
+        std::cout<<"读取任务 S 完成"<<std::endl;
+        rwLock.readUnlock();
+    
+
+    });
+
+    BHGCD::queues.ui.enqueue([&]() {
+
+        rwLock.readLock();
+        std::cout<<"读取任务 7 "<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
+        std::cout<<"读取任务 7 完成"<<std::endl;
+        rwLock.readUnlock();
+
+    });
+
+
+    BHGCD::queues.ui.enqueue([&]() {
+
+        rwLock.readLock();
+        std::cout<<"读取任务 2 "<<std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
+        std::cout<<"读取任务 2 完成"<<std::endl;
+        rwLock.readUnlock();
+        
+
+
+    });
+
+
+    BHGCD::queues.ui.enqueue([&]() {
+        
+        rwLock.writeLock();
+        std::cout<<"写入任务 s"<<std::endl;
+        std::cout<<"写入任务完成 s"<<std::endl;
+        rwLock.writeUnlock();
+
+    });
+
+
+}
+```
+
+读写并行操作互斥的效果 / The effect of mutual exclusion for read-write parallel operations:
+
+``` text
+读取任务 0
+读取任务 0 完成
+写入任务 1
+写入任务完成 1
+读取任务 S 
+读取任务 S 完成
+写入任务 K
+写入任务完成 K 
+读取任务 2 
+读取任务 7 
+读取任务 1
+读取任务 1 完成
+读取任务 2 完成
+读取任务 7 完成
+写入任务 2 
+写入任务完成 2 
+写入任务 s
+写入任务完成 s
+
+```
+
+#### AtomicSemaphore 多线程同步打印
+
+**AtomicSemaphore synchronised printing**
+
+```cpp
+#include <iostream>
+#include <thread>
+#include "BHSync.hpp"
+
+AtomicSemaphore semA(2), semB(0), semC(0);
+
+void printA() {
+    BHGCD::queues.high.enqueue([] {
+            for (int i = 0; i < 100; ++i) {
+                semA.acquire();
+                std::cout << "A";
+                semB.release();
+            }
+    });
+}
+
+void printB() {
+    BHGCD::queues.high.enqueue([] {
+            for (int i = 0; i < 100; ++i) {
+                semB.acquire();
+                semB.acquire();
+                std::cout << "B";
+                semC.release();
+            }
+    });
+}
+
+void printC() {
+    BHGCD::queues.high.enqueue([] {
+            for (int i = 0; i < 100; ++i) {
+                semC.acquire();
+                std::cout << "C-";
+                semA.release(2);
+            }
+    });
+}
+
+int main() {
+    printA();
+    printB();
+    printC();
+    return 0;
+}
+```
+
+功能说明：使用原子信号量控制线程交替打印，保证顺序执行 `AA -> B -> C`。
+
+Description: atomic semaphores synchronize printing in the order `AA -> B -> C`.
+
+```text
+AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-
+```
+
+#### BHGCDController Barrier 与普通任务调度
+
+**BHGCDController barrier and normal task scheduling**
+
+```cpp
+#include <iostream>
+#include "BHSync.hpp"
+
+    // 1. 向 UI 队列提交一些普通任务
+    for (int i = 0; i < 5; ++i) {
+        BHGCD::queues.ui.enqueue([i]() {
+            std::cout<<std::endl << "[UI] Task " << i << " before barrier running on thread "
+                      << std::this_thread::get_id() << "\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(5000));
+        });
+    }
+
+    // 3. 提交一个 barrier 任务
+    BHGCD::queues.ui.enqueueBarrier([]() {
+        std::cout << "[UI] Barrier Task running (waits all before, blocks after) on thread "
+                  << std::this_thread::get_id() << "\n";
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    });
+
+    // 2. 提交 barrier 之后的任务
+    for (int i = 5; i < 10; ++i) {
+        BHGCD::queues.ui.enqueue([i]() {
+            std::cout << "[UI] Task " << i << " before barrier, and before another barrier, running on thread "
+                      << std::this_thread::get_id() << "\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        });
+    }
+    
+    // 再次提交barrier任务
+    BHGCD::queues.ui.enqueueBarrier([]() {
+        std::cout << "\n [UI] Barrier Task running (waits all before, blocks after) on thread "
+                  << std::this_thread::get_id() << "\n";
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    });
+
+    // 再次提交barrier任务之后的任务。
+    for (int i = 20; i < 30; ++i) {
+        BHGCD::queues.ui.enqueue([i]() {
+            std::cout << "[UI] Task " << i << " after barrier, running on thread "
+                      << std::this_thread::get_id() << "\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        });
+    }
+
+    return 0;
+```
+
+任务执行顺序 Sequence of execution of tasks:
+
+```text
+
+[UI] Task 0 before barrier running on thread 0x16fe87000
+[UI] Task 1 before barrier running on thread 0x16ff9f000
+[UI] Task 2 before barrier running on thread 0x17002b000
+[UI] Task 3 before barrier running on thread 0x16ff13000
+[UI] Task 4 before barrier running on thread 0x16fe87000
+
+[UI] Barrier Task running (waits all before, blocks after) on thread 0x16ff9f000
+
+[UI] Task 5 after barrier, and before another barrier, running on thread 0x16ff13000
+[UI] Task 6 after barrier, and before another barrier, running on thread 0x17002b000
+[UI] Task 7 after barrier, and before another barrier, running on thread 0x16ff9f000
+[UI] Task 8 after barrier, and before another barrier, running on thread 0x16ff13000
+[UI] Task 9 after barrier, and before another barrier, running on thread 0x16ff9f000
+
+[UI] Barrier Task running (waits all before, blocks after) on thread 0x17002b000
+
+[UI] Task 20 after barrier, running on thread 0x16ff9f000
+[UI] Task 21 after barrier, running on thread 0x17002b000
+[UI] Task 22 after barrier, running on thread 0x16ff13000
+[UI] Task 25 after barrier, running on thread 0x16ff9f000
+[UI] Task 24 after barrier, running on thread 0x17002b000
+[UI] Task 26 after barrier, running on thread 0x16ff9f000
+[UI] Task 27 after barrier, running on thread 0x16ff13000
+[UI] Task 28 after barrier, running on thread 0x17002b000
+[UI] Task 29 after barrier, running on thread 0x16ff9f000
+
+```
+
+功能说明：演示 barrier 任务阻塞普通任务的执行顺序，类似 iOS/MacOS GCD 的行为。`BHGCDController` 提供的任务队列可以在多线程环境下保证任务开启的先后顺序，使用 FIFO 顺序触发任务执行；同时可以利用 barrier 方式派发任务实现读写互斥，或者任务的分组/分阶段。
+
+Description: barrier tasks block subsequent normal tasks, mimicking iOS/macOS GCD behavior. The queue guarantees tasks are started in FIFO submission order across threads, and barriers can implement read-write exclusion or staged task groups.
+
+#### BHGCDController 组派发和完成后回调
+
+**BHGCDController group dispatch and completion callback**
+
+```cpp
+#include <iostream>
+#include "BHSync.hpp"
+    
+    // 申请一个有效的组的id，用于将任务组合起来
+    // Apply for an effective group ID to combine the tasks together
+    int groupId = BHGCD::queues.ui.getGroupId();
+
+    BHGCD::queues.ui.setCallbackForGroup(groupId, []() {
+        std::cout<<"一家人口都吃完饭了！ The entire family has finished eating!"<<std::endl;
+    });
+
+    BHGCD::queues.ui.enqueueGroup(groupId, []() {
+        std::cout<<"爸爸吃饭  Father eating"<<std::endl;
+    });
+
+    BHGCD::queues.ui.enqueue([]() {
+        std::cout<<"普通任务 Normal task"<<std::endl;
+    });
+
+    BHGCD::queues.ui.enqueueGroup(groupId, []() {
+        std::cout<<"妈妈吃饭 Mother eating "<<std::endl;
+    });
+
+    BHGCD::queues.ui.enqueue([]() {
+        std::cout<<"普通任务 normal task"<<std::endl;
+    });
+
+    BHGCD::queues.ui.enqueueGroup(groupId, []() {
+        std::cout<<"孩子吃饭 Child eating"<<std::endl;
+    });
+
+    BHGCD::queues.ui.enqueueGroup(groupId, []() {
+        std::cout<<"爷爷奶奶吃饭 Grandparents having dinner"<<std::endl;
+    });
+
+    BHGCD::queues.ui.enqueueGroup(groupId, []() {
+        std::cout<<"外公外婆吃饭 Grandparents from mothers' side having dinner"<<std::endl;
+    });
+
+    // 将group启动起来
+    // Fire up the group of tasks
+    BHGCD::queues.ui.fireGroup(groupId);
+
+```
+
+```text
+
+  爸爸吃饭  Father eating
+  普通任务 Normal task
+  爷爷奶奶吃饭 Grandparents having dinner
+  普通任务 normal task
+  外公外婆吃饭 Grandparents from mothers' side having dinner
+  孩子吃饭 Child eating
+  妈妈吃饭 Mother eating 
+  一家人口都吃完饭了！ The entire family has finished eating!
+
+```
+
+#### SmartLock 与 std::mutex 性能对比
+
+**SmartLock vs std::mutex performance**
+
+对比 `SmartLock` 与 `std::mutex` 的性能消耗。
+
+Compare the performance of `SmartLock` and `std::mutex`.
+
+```cpp
+
+// ---------------------------
+// 测试 SmartLock 性能 / Test for performance of SmartLock
+// ---------------------------
+void testSmartSpinLock(size_t numThreads, size_t iterations) {
+    SmartLock lock;             // 自定义自旋锁
+    size_t counter = 0;             // 共享计数器
+
+    auto start = std::chrono::high_resolution_clock::now();
+
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < numThreads; ++i) {
+        threads.emplace_back([&]() {
+            for (size_t j = 0; j < iterations; ++j) {
+                lock.lock();
+                ++counter;
+                lock.unlock();
+            }
+        });
+    }
+    for (auto &t : threads) t.join();
+
+    auto end = std::chrono::high_resolution_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+
+    std::cout << "[SmartLock] Threads=" << numThreads
+              << ", Iterations=" << iterations
+              << ", Counter=" << counter
+              << ", Time=" << elapsed << "ms\n";
+}
+
+// ---------------------------
+// 测试 std::mutex 性能 / Test for performance of std::mutex
+// ---------------------------
+void testStdMutex(size_t numThreads, size_t iterations) {
+    std::mutex lock;                // 标准互斥锁
+    size_t counter = 0;             // 共享计数器
+
+    auto start = std::chrono::high_resolution_clock::now();
+
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < numThreads; ++i) {
+        threads.emplace_back([&]() {
+            for (size_t j = 0; j < iterations; ++j) {
+                std::lock_guard<std::mutex> guard(lock);
+                ++counter;
+            }
+        });
+    }
+    for (auto &t : threads) t.join();
+
+    auto end = std::chrono::high_resolution_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+
+    std::cout << "[std::mutex]    Threads=" << numThreads
+              << ", Iterations=" << iterations
+              << ", Counter=" << counter
+              << ", Time=" << elapsed << "ms\n";
+}
+
+```
+
+性能差异 Difference in performance:
+
+临界区内无耗时操作，只修改一个变量的内容：
+
+The code in the critical section only modifies the counter variable, without performing any other operations:
+
+```text
+[SmartLock] Threads=8, Iterations=10000000, Counter=80000000, Time=812ms
+[std::mutex] Threads=8, Iterations=10000000, Counter=80000000, Time=3024ms
+```
+
+临界区内添加模拟的 50ns 耗时操作：
+
+Add simulated 50ns time-consuming operation within the critical section:
+
+```text
+[SmartLock] Threads=8, Iterations=100000, Counter=800000, Time=2145ms
+[std::mutex] Threads=8, Iterations=100000, Counter=800000, Time=12408ms
+```
+
+临界区内添加模拟的 100ns 耗时操作：
+
+Add simulated 100ns time-consuming operation within the critical section:
+
+```text
+[SmartLock] Threads=8, Iterations=4000, Counter=32000, Time=81ms
+[std::mutex] Threads=8, Iterations=4000, Counter=32000, Time=421ms
+```
+
+临界区内添加模拟的 50us 耗时操作：
+
+Add simulated 50us time-consuming operation within the critical section:
+
+```text
+[SmartLock] Threads=8, Iterations=4000, Counter=32000, Time=76ms
+[std::mutex] Threads=8, Iterations=4000, Counter=32000, Time=440ms
+```
+
+临界区内添加模拟的 100us 耗时操作：
+
+Add simulated 100us time-consuming operation within the critical section:
+
+```text
+[SmartLock] Threads=8, Iterations=4000, Counter=32000, Time=84ms
+[std::mutex]  Threads=8, Iterations=4000, Counter=32000, Time=641ms
+```
+
+结论：无论临界区内是否包含耗时操作，`SmartLock` 显著降低的开销都可以成倍提高并发任务之间同步时的性能。实际结果随平台变化，建议在目标环境测量。
+
+Conclusion: whether or not the critical section contains time-consuming work, `SmartLock` can significantly reduce synchronization overhead. Actual results vary by platform; measure on your target environment.
+
 ## 平台与对齐工具
 
 **Platform and alignment utilities**
