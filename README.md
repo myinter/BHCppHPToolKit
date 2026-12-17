@@ -200,6 +200,26 @@ if (!queue.try_pop(value)) return 5;
 
 **Worker threads and synchronization**
 
+`BHSync.hpp` 提供一套基于 `std::atomic` 的线程同步工具，尽量避开 `std::mutex` 和 `std::condition_variable`，并借鉴 macOS/iOS GCD 的队列调度思想。主要组件：
+
+- `SmartLock`：智能自旋锁，按自旋、让出 CPU、短暂休眠逐级退避，兼顾短临界区和长临界区。
+- `RWSmartLock`：读写互斥智能锁，支持多读单写，退避策略与 `SmartLock` 一致。
+- `RecursiveSmartLock`：同线程可重入的递归锁，重复加锁不会阻塞自身。
+- `AtomicSemaphore`：原子信号量，支持 `acquire`、`release(n)`、非阻塞 `try_acquire` 和带超时的 `try_acquire_for`。
+- `BHGCDController`：基于队列的任务线程池，支持线程优先级、barrier 任务、任务组以及完成后回调。
+
+`BHSync.hpp` provides a set of thread synchronization tools built on `std::atomic`. It avoids `std::mutex` and `std::condition_variable` where possible and follows the queue-dispatch model of macOS/iOS GCD. Main components:
+
+- `SmartLock`: smart spin lock that backs off from spinning to yielding and short sleeps; suitable for both short and long critical sections.
+- `RWSmartLock`: read-write spin lock with multiple readers and a single writer, using the same backoff strategy as `SmartLock`.
+- `RecursiveSmartLock`: reentrant lock for the same thread; re-locking does not block itself.
+- `AtomicSemaphore`: atomic semaphore supporting `acquire`, `release(n)`, non-blocking `try_acquire` and timed `try_acquire_for`.
+- `BHGCDController`: queue-based worker pool with thread priorities, barrier tasks, task groups and completion callbacks.
+
+在作者的对比测试中，短临界区和高竞争场景下 `SmartLock` 的耗时明显低于 `std::mutex`。实际表现取决于平台、核心数和临界区长度，建议按目标环境测量。
+
+In the author's benchmarks, `SmartLock` had significantly lower overhead than `std::mutex` in short critical sections under high contention. Actual results depend on the platform, core count and critical-section length; measure on your target environment.
+
 `BHGCD::BHGCDController` 管理固定数量的工作线程。构造参数为线程数和 `BHGCD::ThreadPriority`（`UI`、`High`、`Normal`、`Background`，具体效果由平台实现决定）。请使用正数线程数；默认值取自 `std::thread::hardware_concurrency()`，可能为 0。`enqueue` 可在任意线程调用，任务会被复制入队并由工作线程并发执行，普通任务之间不保证执行顺序。
 
 `BHGCD::BHGCDController` owns a fixed set of worker threads. The constructor takes the thread count and a `BHGCD::ThreadPriority` (`UI`, `High`, `Normal`, `Background`; the effect is platform-specific). Choose a positive count; the default comes from `std::thread::hardware_concurrency()` and may be 0. `enqueue` may be called from any thread. Tasks are copied into the queue and run concurrently; no ordering is guaranteed between normal tasks.
@@ -230,9 +250,9 @@ if (result.get() != 43) return 6;
 
 The destructor signals workers to exit and joins them; queued tasks that have not started may be discarded. Wait for the work you need (for example `future.get()`) before destroying the controller. Never destroy the owning controller from inside a task, and avoid blocking a worker while waiting for another task on the same pool, which can deadlock or starve all workers.
 
-池的锁只保护分配操作。用 `SmartLock::Guard` 保护共享数据，读写分离用 `RWSmartLock`，同一线程需要重复加锁时用 `RecursiveSmartLock`。`AtomicSemaphore` 可通过 `release()` 通知等待 `acquire()` 的线程。
+池的锁只保护分配操作。用 `SmartLock::Guard` 保护共享数据，读写分离用 `RWSmartLock`，同一线程需要重复加锁时用 `RecursiveSmartLock`。`AtomicSemaphore` 可通过 `release()` 通知等待 `acquire()` 的线程，也可用 `release(n)` 一次放行多个等待者。
 
-Allocator locks protect allocation operations. Guard shared data with `SmartLock::Guard`, use `RWSmartLock` for separate readers and writers, and use `RecursiveSmartLock` for reentrant locking. Signal a thread waiting in `AtomicSemaphore::acquire()` with `release()`.
+Allocator locks protect allocation operations. Guard shared data with `SmartLock::Guard`, use `RWSmartLock` for separate readers and writers, and use `RecursiveSmartLock` for reentrant locking. Signal a thread waiting in `AtomicSemaphore::acquire()` with `release()`, or wake multiple waiters at once with `release(n)`.
 
 ```cpp
 SmartLock mutex;
@@ -248,6 +268,41 @@ rw.writeUnlock();
 rw.readLock();
 int snapshot = published;
 rw.readUnlock();
+RecursiveSmartLock recursive;
+recursive.lock();
+recursive.lock();  // 同一线程重入，不会阻塞 / Reentrant from the same thread
+recursive.unlock();
+recursive.unlock();
+```
+
+`AtomicSemaphore` 可以按资源数量控制多个任务的执行顺序。下面的三个任务循环按 `AA -> B -> C` 输出，`semB.acquire(2)` 等待两个 `A`，`semA.release(2)` 再放行下一轮 `A`：
+
+`AtomicSemaphore` can order several tasks by resource count. The three tasks below print `AA -> B -> C` repeatedly: `semB.acquire(2)` waits for two `A`s, and `semA.release(2)` releases the next pair of `A`s.
+
+```cpp
+AtomicSemaphore semA(2), semB(0), semC(0);
+BHGCD::BHGCDController pool(3);
+pool.enqueue([&] {
+    for (int i = 0; i < 3; ++i) {
+        semA.acquire();
+        std::cout << 'A';
+        semB.release();
+    }
+});
+pool.enqueue([&] {
+    for (int i = 0; i < 3; ++i) {
+        semB.acquire(2);
+        std::cout << 'B';
+        semC.release();
+    }
+});
+pool.enqueue([&] {
+    for (int i = 0; i < 3; ++i) {
+        semC.acquire();
+        std::cout << 'C';
+        semA.release(2);
+    }
+});
 ```
 
 ### 屏障任务
@@ -265,9 +320,9 @@ workers.enqueueBarrier([&atBarrier] { atBarrier.set_value(7); });
 if (barrierReached.get() != 7) return 7;
 ```
 
-不要在屏障任务内部阻塞等待后续普通任务完成，否则后续任务无法被取出，会形成死锁。需要严格顺序时，显式等待前置任务的 `future` 或使用计数器同步进一步确认结果。
+不要在屏障任务内部阻塞等待后续普通任务完成，否则后续任务无法被取出，会形成死锁。需要严格顺序时，显式等待前置任务的 `future` 或使用计数器同步进一步确认结果。屏障也可用于简化读写互斥或分阶段任务：把读任务放在屏障之间并行，把写任务本身作为屏障提交。
 
-Do not block inside a barrier task waiting for later normal tasks: later tasks cannot be dequeued until the barrier finishes, which would deadlock. For strict ordering, also wait on earlier tasks’ futures or synchronize with a counter.
+Do not block inside a barrier task waiting for later normal tasks: later tasks cannot be dequeued until the barrier finishes, which would deadlock. For strict ordering, also wait on earlier tasks’ futures or synchronize with a counter. Barriers also simplify read-write exclusion and phased work: place read tasks between barriers to run in parallel, and submit write tasks as barriers.
 
 ### 任务组
 
