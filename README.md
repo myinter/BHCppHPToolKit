@@ -395,6 +395,55 @@ if (!workers.fireGroup(group)) return 9;
 if (groupResult.get() != 1) return 9;
 ```
 
+### 按线程协程与阻塞任务卸载（`execBlocking`）
+
+**Per-thread coroutines and blocking task offload (`execBlocking`)**
+
+`BHGCDController` 内置了按工作线程可控上限的协程调度能力，隐藏了底层协程池与阻塞池细节，开发者无需编写 `co_await`，依然以普通“任务”的方式提交重 I/O 工作：
+
+- **配置每线程协程数**：可通过 `BHGCDController(threadCount, priority, coroutinesPerThread)` 统一指定，或传入 `std::array<size_t, N>`（零堆分配）为每个工作线程单独指定协程并发上限；运行期可通过 `setThreadCoroutineLimit(index, maxCoroutines)` 与 `threadCoroutineLimit(index)` 动态调整和查询。
+- **提交阻塞重 I/O 任务**：调用 `execBlocking(blockingFn, onComplete)`（或定向到某线程的 `execBlockingOnThread(index, blockingFn, onComplete)`）。`blockingFn` 会自动卸载到内部后台阻塞执行器运行，期间当前工作线程的协程挂起并立即让出线程，继续处理同线程上的其他普通任务或协程；`blockingFn` 完成后自动切回原工作线程执行 `onComplete(result)`。
+
+`BHGCDController` includes built-in per-thread coroutine scheduling that hides coroutine-pool and blocking-pool details behind a plain task API—no `co_await` required:
+
+- **Per-thread coroutine limits**: configure a uniform limit with `BHGCDController(threadCount, priority, coroutinesPerThread)`, or pass a `std::array<size_t, N>` (zero heap allocation) to set a distinct coroutine concurrency limit for each worker thread. Limits can also be adjusted or inspected at runtime via `setThreadCoroutineLimit(index, maxCoroutines)` and `threadCoroutineLimit(index)`.
+- **Offloading blocking / heavy-I/O tasks**: call `execBlocking(blockingFn, onComplete)` (or `execBlockingOnThread(index, blockingFn, onComplete)` to pin to a specific worker thread). `blockingFn` is automatically offloaded to an internal background blocking runner while the worker's coroutine suspends and immediately yields the thread to other tasks or coroutines on the same thread; once `blockingFn` completes, `onComplete(result)` resumes automatically on the original worker thread.
+
+```cpp
+// 3 个工作线程，分别配置 8 / 4 / 2 个并发协程槽位（使用 std::array 无堆分配）
+// 3 worker threads with per-thread coroutine limits of 8, 4, and 2 (zero heap alloc via std::array)
+BHGCD::BHGCDController gcd(std::array<std::size_t, 3>{8, 4, 2}, BHGCD::ThreadPriority::Normal);
+
+// 运行期调整指定线程的协程上限 / Adjust a thread's coroutine limit at runtime
+gcd.setThreadCoroutineLimit(2, 4);
+
+// 普通任务中遇到重 I/O 时直接调用 execBlocking（免 co_await）：
+// 当前工作线程不会被磁盘/数据库 I/O 阻塞，立刻继续处理其他任务；完成后自动回原工作线程执行回调。
+// Call execBlocking directly inside an enqueue task when heavy I/O is needed (no co_await):
+// The worker thread yields immediately to other tasks instead of blocking on disk/DB I/O,
+// and the completion callback automatically runs back on the worker thread.
+gcd.enqueue([&gcd] {
+    // 1. 先做轻量预处理 / Lightweight preprocessing on the worker thread
+    int postId = 42;
+
+    // 2. 遇到重 I/O 时卸载执行，不阻塞当前线程 / Offload heavy I/O without blocking this worker
+    gcd.execBlocking(
+        [postId]() -> std::string {
+            // 执行磁盘读写或数据库查询 / Perform disk or database I/O
+            return "post-" + std::to_string(postId);
+        },
+        [](std::string payload) {
+            // 3. 完成后自动回到工作线程继续处理结果 / Handle result back on the worker thread
+            (void)payload;
+        }
+    );
+});
+
+// 定向到线程 0 执行阻塞任务与轻任务 / Pin blocking and normal tasks to worker thread 0
+gcd.execBlockingOnThread(0, [] { return 42; }, [](int v) { (void)v; });
+gcd.enqueueOnThread(0, [] { /* runs immediately on thread 0 even while blocking tasks are suspended */ });
+```
+
 ### 全局工作队列
 
 **Global queues**

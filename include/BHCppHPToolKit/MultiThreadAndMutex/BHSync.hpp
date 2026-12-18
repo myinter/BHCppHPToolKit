@@ -34,13 +34,19 @@
 
 #pragma once
 #include "../MultiPlatforms/PlatformThread.hpp"
+#include <array>
 #include <atomic>
+#include <coroutine>
 #include <thread>
 #include <vector>
 #include <deque>
 #include <functional>
 #include <chrono>
 #include <iostream>
+#include <memory>
+#include <optional>
+#include <type_traits>
+#include <utility>
 #include "BHLocks.hpp"
 #include <unordered_map>
 #include <unordered_set>
@@ -171,12 +177,33 @@ inline void setThreadPriority(std::thread &t, ThreadPriority p) {
 class BHGCDController {
 public:
     explicit BHGCDController(size_t threadCount = std::thread::hardware_concurrency(),
+                             ThreadPriority priority = ThreadPriority::Normal,
+                             size_t coroutinesPerThread = 1)
+        : poolPriority(priority) {
+        if (threadCount == 0) threadCount = 1;
+        if (coroutinesPerThread == 0) coroutinesPerThread = 1;
+        try {
+            startThreadsUniform(threadCount, coroutinesPerThread);
+        } catch (...) {
+            stop(); // Join any workers created before a thread allocation failure.
+            throw;
+        }
+    }
+
+    // 为每个工作线程单独指定协程并发上限（使用 std::array 避免堆分配）
+    // Configure per-thread coroutine concurrency limits individually (uses std::array to avoid heap allocation).
+    template <size_t N>
+    explicit BHGCDController(const std::array<size_t, N>& coroutinesPerThreadList,
                              ThreadPriority priority = ThreadPriority::Normal)
         : poolPriority(priority) {
         try {
-            startThreads(threadCount);
+            if constexpr (N == 0) {
+                startThreadsUniform(1, 1);
+            } else {
+                startThreads(coroutinesPerThreadList.data(), N);
+            }
         } catch (...) {
-            stop(); // Join any workers created before a thread allocation failure.
+            stop();
             throw;
         }
     }
@@ -185,6 +212,25 @@ public:
 
     BHGCDController(const BHGCDController&) = delete;
     BHGCDController& operator=(const BHGCDController&) = delete;
+
+    size_t threadCount() const noexcept { return _workers.size(); }
+
+    void setThreadCoroutineLimit(size_t threadIndex, size_t maxCoroutines) {
+        if (threadIndex >= _workers.size()) return;
+        if (maxCoroutines == 0) maxCoroutines = 1;
+        {
+            SmartLock::Guard guard(_lock);
+            _workers[threadIndex]->maxCoroutines = maxCoroutines;
+            _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        _taskEpoch.notify_all();
+    }
+
+    size_t threadCoroutineLimit(size_t threadIndex) const {
+        if (threadIndex >= _workers.size()) return 0;
+        SmartLock::Guard guard(const_cast<SmartLock&>(_lock));
+        return _workers[threadIndex]->maxCoroutines;
+    }
 
     // 普通任务
     void enqueue(const std::function<void()>& func) {
@@ -195,6 +241,70 @@ public:
             _taskEpoch.fetch_add(1, std::memory_order_relaxed);
         }
         _taskEpoch.notify_one();
+    }
+
+    // 定向投递到指定工作线程的普通任务
+    void enqueueOnThread(size_t threadIndex, std::function<void()> func) {
+        if (_workers.empty()) return;
+        const size_t idx = threadIndex % _workers.size();
+        {
+            SmartLock::Guard guard(_lock);
+            if (_stopping) return;
+            _workers[idx]->directedTasks.push_back(TaskItem{-1, std::move(func), false});
+            _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        _taskEpoch.notify_all();
+    }
+
+    // 执行阻塞型重 I/O 任务（免 co_await）：
+    // blockingFn 会自动卸载到内部后台阻塞执行器运行，期间当前工作线程的协程挂起并立即让出线程，
+    // 让同线程上的其他普通任务或协程继续执行；blockingFn 完成后自动切回原工作线程执行 onComplete(result)。
+    //
+    // Execute a blocking / heavy-I/O task without requiring co_await:
+    // blockingFn is automatically offloaded to an internal background blocking runner while the
+    // worker's coroutine suspends and immediately yields the worker thread to other queued tasks
+    // or coroutines on the same thread; once blockingFn finishes, onComplete(result) resumes on
+    // the original worker thread.
+    template <typename BlockingFn, typename OnComplete>
+    void execBlocking(BlockingFn&& blockingFn, OnComplete&& onComplete) {
+        const size_t idx = _nextBlockingWorker.fetch_add(1, std::memory_order_relaxed) % _workers.size();
+        execBlockingOnThread(idx, std::forward<BlockingFn>(blockingFn), std::forward<OnComplete>(onComplete));
+    }
+
+    // 执行无完成回调的阻塞型重 I/O 任务（免 co_await）。
+    // Execute a blocking / heavy-I/O task without a completion callback (no co_await required).
+    template <typename BlockingFn>
+    void execBlocking(BlockingFn&& blockingFn) {
+        execBlocking(std::forward<BlockingFn>(blockingFn), []() {});
+    }
+
+    // 在指定工作线程上执行阻塞型重 I/O 任务（受该线程的协程并发上限约束），
+    // 阻塞阶段自动卸载不占该线程，完成后自动切回该指定工作线程执行 onComplete(result)。
+    //
+    // Execute a blocking / heavy-I/O task pinned to a specific worker thread (bounded by that
+    // thread's coroutine limit). The blocking work is offloaded so the thread remains free for
+    // other tasks/coroutines, and onComplete(result) automatically resumes on the same thread.
+    template <typename BlockingFn, typename OnComplete>
+    void execBlockingOnThread(size_t threadIndex, BlockingFn&& blockingFn, OnComplete&& onComplete) {
+        if (_workers.empty()) return;
+        const size_t idx = threadIndex % _workers.size();
+        ensureBlockingRunner();
+
+        using ResultT = std::invoke_result_t<std::decay_t<BlockingFn>>;
+        auto work = std::make_shared<std::decay_t<BlockingFn>>(std::forward<BlockingFn>(blockingFn));
+        auto done = std::make_shared<std::decay_t<OnComplete>>(std::forward<OnComplete>(onComplete));
+
+        auto factory = [this, idx, work = std::move(work), done = std::move(done)]() -> InternalCoro {
+            return runBlockingCoro<ResultT>(this, _workers[idx].get(), work, done);
+        };
+
+        {
+            SmartLock::Guard guard(_lock);
+            if (_stopping) return;
+            _workers[idx]->pendingCoros.push_back(std::move(factory));
+            _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        _taskEpoch.notify_all();
     }
 
     // barrier 任务
@@ -313,6 +423,175 @@ private:
         bool isBarrier;
     };
 
+    struct InternalCoro {
+        struct promise_type {
+            InternalCoro get_return_object() noexcept {
+                return InternalCoro{std::coroutine_handle<promise_type>::from_promise(*this)};
+            }
+            std::suspend_always initial_suspend() noexcept { return {}; }
+            std::suspend_always final_suspend() noexcept { return {}; }
+            void return_void() noexcept {}
+            void unhandled_exception() noexcept {
+                try {
+                    std::rethrow_exception(std::current_exception());
+                } catch (const std::exception& e) {
+                    std::cerr << "BHGCD::BHGCDController coroutine failed: " << e.what() << '\n';
+                } catch (...) {
+                    std::cerr << "BHGCD::BHGCDController coroutine failed: unknown exception\n";
+                }
+            }
+        };
+
+        using Handle = std::coroutine_handle<promise_type>;
+        Handle handle{};
+
+        explicit InternalCoro(Handle h = {}) noexcept : handle(h) {}
+        InternalCoro(InternalCoro&& other) noexcept : handle(std::exchange(other.handle, {})) {}
+        InternalCoro& operator=(InternalCoro&&) = delete;
+        InternalCoro(const InternalCoro&) = delete;
+        ~InternalCoro() {
+            if (handle) handle.destroy();
+        }
+        Handle release() noexcept { return std::exchange(handle, {}); }
+    };
+
+    struct WorkerState {
+        explicit WorkerState(size_t limit) : maxCoroutines(limit > 0 ? limit : 1) {}
+        size_t maxCoroutines = 1;
+        size_t activeCoroutines = 0;
+        std::deque<InternalCoro::Handle> readyCoros;
+        std::deque<std::function<InternalCoro()>> pendingCoros;
+        std::deque<TaskItem> directedTasks;
+    };
+
+    struct BlockingRunner {
+        explicit BlockingRunner(size_t count) {
+            if (count == 0) count = 1;
+            poolThreads.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                poolThreads.emplace_back([this]() { loop(); });
+            }
+        }
+        ~BlockingRunner() { shutdown(); }
+        void post(std::function<void()> fn) {
+            {
+                SmartLock::Guard guard(mu);
+                if (stopping) return;
+                jobs.push_back(std::move(fn));
+                epoch.fetch_add(1, std::memory_order_relaxed);
+            }
+            epoch.notify_one();
+        }
+        void shutdown() noexcept {
+            {
+                SmartLock::Guard guard(mu);
+                if (stopping) return;
+                stopping = true;
+                epoch.fetch_add(1, std::memory_order_relaxed);
+            }
+            epoch.notify_all();
+            for (auto& t : poolThreads) {
+                if (t.joinable()) t.join();
+            }
+            poolThreads.clear();
+        }
+        void loop() noexcept {
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    SmartLock::Guard guard(mu);
+                    if (jobs.empty()) {
+                        if (stopping) return;
+                        const auto obs = epoch.load(std::memory_order_relaxed);
+                        guard.unlock();
+                        epoch.wait(obs, std::memory_order_relaxed);
+                        continue;
+                    }
+                    fn = std::move(jobs.front());
+                    jobs.pop_front();
+                }
+                if (fn) {
+                    try { fn(); } catch (...) {}
+                }
+            }
+        }
+        SmartLock mu;
+        std::atomic<std::uint64_t> epoch{0};
+        std::deque<std::function<void()>> jobs;
+        bool stopping = false;
+        std::vector<std::thread> poolThreads;
+    };
+
+    template <typename R>
+    struct OffloadAwaitable {
+        struct Empty {};
+        using StorageT = std::conditional_t<std::is_void_v<R>, Empty, std::optional<R>>;
+
+        BHGCDController& controller;
+        WorkerState& worker;
+        std::function<R()> fn;
+        StorageT result{};
+
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(InternalCoro::Handle h) {
+            controller.postBlocking([this, h]() {
+                try {
+                    if constexpr (std::is_void_v<R>) {
+                        fn();
+                    } else {
+                        result.emplace(fn());
+                    }
+                } catch (const std::exception& e) {
+                    std::cerr << "BHGCD::BHGCDController blocking task failed: " << e.what() << '\n';
+                } catch (...) {
+                    std::cerr << "BHGCD::BHGCDController blocking task failed: unknown exception\n";
+                }
+                controller.resumeCoroutine(worker, h);
+            });
+        }
+        auto await_resume() noexcept {
+            if constexpr (!std::is_void_v<R>) {
+                return std::move(result);
+            }
+        }
+    };
+
+    template <typename ResultT, typename WorkPtr, typename DonePtr>
+    static InternalCoro runBlockingCoro(BHGCDController* self, WorkerState* worker,
+                                        WorkPtr work, DonePtr done) {
+        if constexpr (std::is_void_v<ResultT>) {
+            co_await OffloadAwaitable<void>{*self, *worker, [work]() { (*work)(); }};
+            runTaskSafely([done]() { (*done)(); });
+        } else {
+            auto result = co_await OffloadAwaitable<ResultT>{*self, *worker, [work]() { return (*work)(); }};
+            if (result.has_value()) {
+                runTaskSafely([done, val = std::move(*result)]() mutable { (*done)(std::move(val)); });
+            }
+        }
+        co_return;
+    }
+
+    void ensureBlockingRunner() {
+        SmartLock::Guard guard(_blockingInitLock);
+        if (!_blockingRunner) {
+            const size_t n = std::max<size_t>(2, std::thread::hardware_concurrency());
+            _blockingRunner = std::make_unique<BlockingRunner>(n);
+        }
+    }
+
+    void postBlocking(std::function<void()> fn) {
+        _blockingRunner->post(std::move(fn));
+    }
+
+    void resumeCoroutine(WorkerState& worker, InternalCoro::Handle h) {
+        {
+            SmartLock::Guard guard(_lock);
+            worker.readyCoros.push_back(h);
+            _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        _taskEpoch.notify_all();
+    }
+
     SmartLock _lock;
     // 只负责唤醒等待线程；共享状态的可见性由 _lock 的 acquire/release 保证。
     std::atomic<std::uint64_t> _taskEpoch{0};
@@ -326,7 +605,11 @@ private:
     std::unordered_map<int, std::vector<std::function<void()>>> _pendingGroupTasks;
     std::unordered_set<int> _existGroups;
     std::unordered_set<int> _firedGroups;
+    std::vector<std::unique_ptr<WorkerState>> _workers;
     std::vector<std::thread> threads;
+    SmartLock _blockingInitLock;
+    std::unique_ptr<BlockingRunner> _blockingRunner;
+    std::atomic<size_t> _nextBlockingWorker{0};
     const ThreadPriority poolPriority;
 
     static void runTaskSafely(const std::function<void()>& func) {
@@ -340,16 +623,40 @@ private:
         }
     }
 
-    void startThreads(size_t count) {
+    void startThreadsUniform(size_t count, size_t coroutinesPerThread) {
         if (count == 0) count = 1;
+        if (coroutinesPerThread == 0) coroutinesPerThread = 1;
+        _workers.reserve(count);
         threads.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-            threads.emplace_back([this]() { workLoop(); });
+            _workers.push_back(std::make_unique<WorkerState>(coroutinesPerThread));
+        }
+        for (size_t i = 0; i < count; ++i) {
+            threads.emplace_back([this, i]() { workLoop(i); });
+            BHGCD::setThreadPriority(threads.back(), poolPriority);
+        }
+    }
+
+    void startThreads(const size_t* coroutineLimits, size_t count) {
+        if (count == 0 || !coroutineLimits) {
+            startThreadsUniform(1, 1);
+            return;
+        }
+        _workers.reserve(count);
+        threads.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            _workers.push_back(std::make_unique<WorkerState>(coroutineLimits[i] ? coroutineLimits[i] : 1));
+        }
+        for (size_t i = 0; i < count; ++i) {
+            threads.emplace_back([this, i]() { workLoop(i); });
             BHGCD::setThreadPriority(threads.back(), poolPriority);
         }
     }
 
     void stop() {
+        if (_blockingRunner) {
+            _blockingRunner->shutdown();
+        }
         {
             SmartLock::Guard guard(_lock);
             if (!_stopping) {
@@ -364,6 +671,15 @@ private:
             if (t.joinable()) t.join();
         }
         threads.clear();
+        for (auto& w : _workers) {
+            while (!w->readyCoros.empty()) {
+                auto h = w->readyCoros.front();
+                w->readyCoros.pop_front();
+                if (h) h.destroy();
+            }
+            w->pendingCoros.clear();
+            w->directedTasks.clear();
+        }
     }
 
     std::function<void()> finishGroupTask(int groupId) {
@@ -390,19 +706,44 @@ private:
         return callback;
     }
 
-    void workLoop() {
+    void workLoop(size_t workerIdx) {
+        auto& self = *_workers[workerIdx];
         for (;;) {
             TaskItem task;
+            InternalCoro::Handle coroToResume{};
+            std::function<InternalCoro()> coroToStart;
             bool barrier = false;
-            bool haveTask = false;
+            bool haveWork = false;
 
-            // 等待可执行任务：没有屏障运行且队列非空，或者收到停机信号。
+            // 优先恢复本线程已就绪协程，其次在未达本线程协程上限时启动新协程，
+            // 再执行本线程定向任务或全局任务队列。
             for (;;) {
                 std::uint64_t observed = 0;
                 {
                     SmartLock::Guard guard(_lock);
-                    if (_stopping) return;
-                    if (!_barrierActive && !_tasksQ.empty()) {
+                    if (_stopping && self.readyCoros.empty()) return;
+                    if (!self.readyCoros.empty()) {
+                        coroToResume = self.readyCoros.front();
+                        self.readyCoros.pop_front();
+                        haveWork = true;
+                        break;
+                    }
+                    if (!_stopping && !self.pendingCoros.empty() &&
+                        self.activeCoroutines < self.maxCoroutines) {
+                        coroToStart = std::move(self.pendingCoros.front());
+                        self.pendingCoros.pop_front();
+                        ++self.activeCoroutines;
+                        haveWork = true;
+                        break;
+                    }
+                    if (!_stopping && !_barrierActive && !self.directedTasks.empty()) {
+                        task = std::move(self.directedTasks.front());
+                        self.directedTasks.pop_front();
+                        ++_activeNormal;
+                        haveWork = true;
+                        break;
+                    }
+                    if (!_stopping && !_barrierActive && !_tasksQ.empty()) {
                         task = std::move(_tasksQ.front());
                         _tasksQ.pop_front();
                         if (task.isBarrier) {
@@ -411,14 +752,32 @@ private:
                         } else {
                             ++_activeNormal;
                         }
-                        haveTask = true;
+                        haveWork = true;
                         break;
                     }
                     observed = _taskEpoch.load(std::memory_order_relaxed);
                 }
                 _taskEpoch.wait(observed, std::memory_order_relaxed);
             }
-            if (!haveTask) continue;
+            if (!haveWork) continue;
+
+            if (coroToStart) {
+                InternalCoro created = coroToStart();
+                coroToResume = created.release();
+            }
+
+            if (coroToResume) {
+                coroToResume.resume();
+                if (coroToResume.done()) {
+                    coroToResume.destroy();
+                    SmartLock::Guard guard(_lock);
+                    if (self.activeCoroutines > 0) --self.activeCoroutines;
+                    if (!self.pendingCoros.empty()) {
+                        _taskEpoch.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                continue;
+            }
 
             if (barrier) {
                 // 等待屏障之前已经出队的普通任务全部完成。
