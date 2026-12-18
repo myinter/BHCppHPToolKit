@@ -133,6 +133,19 @@ public:
         : mapping_(std::move(other.mapping_)), range_(other.range_),
           data_(std::exchange(other.data_, nullptr)) {}
 
+    HugePageExtent& operator=(HugePageExtent&& other) noexcept {
+        if (this != &other) {
+            if (mapping_) {
+                SmartLock::Guard guard(mapping_->lock);
+                mapping_->ranges().release(range_);
+            }
+            mapping_ = std::move(other.mapping_);
+            range_ = other.range_;
+            data_ = std::exchange(other.data_, nullptr);
+        }
+        return *this;
+    }
+
     ~HugePageExtent() {
         if (mapping_) {
             SmartLock::Guard guard(mapping_->lock);

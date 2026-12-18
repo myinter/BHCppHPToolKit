@@ -94,6 +94,54 @@ local.deallocate(another);
 
 `recycle` calls `reset()` before destruction. Explicit `deallocate` invokes the destructor directly. Stop using a pointer after recycling it. Use the factories below for automatic cleanup.
 
+### 按类型配置大页与作用域（Global / ThreadLocal）
+
+**Per-type huge pages and pool scope (Global / ThreadLocal)**
+
+`SegmentedObjectPool<T>` 支持按对象类型单独配置是否使用 Linux HugeTLB 大页批量分配（`MiB2` / `GiB1`），以及默认使用进程级共享池（`Global`）还是线程本地无锁池（`ThreadLocal`）。支持编译期特化 `SegmentedObjectPoolTraits<T>` 与运行期 `configure()` / `enableHugePages()` / `setDefaultScope()` 两种方式；在不支持 HugeTLB 的平台上会自动安全回退到常规对齐分配。线程本地池分配的对象必须在创建它的线程上且线程退出前销毁或回收。
+
+`SegmentedObjectPool<T>` supports per-type configuration for Linux HugeTLB huge-page allocation (`MiB2` / `GiB1`) and default pool scope (`Global` shared pool vs. lock-free `ThreadLocal` pool). You can configure a type at compile time via `SegmentedObjectPoolTraits<T>` or at runtime via `configure()`, `enableHugePages()`, and `setDefaultScope()`. Platforms without HugeTLB support fall back safely to standard aligned allocation. Objects allocated from a `ThreadLocal` pool must be destroyed or recycled on the same thread before thread exit.
+
+```cpp
+// 方式 1：编译期按类型特化（2 MiB 大页 + 线程本地池）
+struct RequestScratch : PooledObject<RequestScratch> {
+    int id = 0;
+    explicit RequestScratch(int v) : id(v) {}
+};
+
+template <>
+struct SegmentedObjectPoolTraits<RequestScratch> {
+    static constexpr bool use_huge_pages = true;
+    static constexpr SegmentedObjectPoolHugePageSize huge_page_size =
+        SegmentedObjectPoolHugePageSize::MiB2;
+    static constexpr SegmentedObjectPoolScope default_scope =
+        SegmentedObjectPoolScope::ThreadLocal;
+    static constexpr std::size_t min_pages_per_segment = 4;
+    static constexpr double growth_factor = 1.0;
+};
+
+// 按默认作用域（ThreadLocal）分配，recycle 自动归还至原所属池
+auto* scratch = RequestScratch::create(1);
+scratch->recycle();
+
+// 方式 2：运行期按类型配置（1 GiB 大页 + 切换 Global/ThreadLocal）
+SegmentedObjectPool<Job>::configure({
+    .useHugePages = true,
+    .hugePageSize = SegmentedObjectPoolHugePageSize::GiB1,
+    .scope = SegmentedObjectPoolScope::Global,
+});
+
+// 显式指定作用域获取池或创建对象
+auto& globalPool = SegmentedObjectPool<Job>::instance();
+auto& localPool  = SegmentedObjectPool<Job>::thread_local_instance();
+auto* localJob   = Job::create_local("fast-path");
+localJob->recycle();
+
+// 线程本地池化智能指针（同线程内零锁使用）
+auto localUnique = make_segmented_unique_local<std::string>("tmp");
+auto localShared = make_segmented_shared_local<std::string>("shared-tmp");
+```
+
 ## 池化智能指针：独占、共享与弱引用
 
 **Pooled smart pointers: unique, shared and weak ownership**
