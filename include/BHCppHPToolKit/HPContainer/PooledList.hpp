@@ -69,7 +69,9 @@ public:
     std::size_t size() const noexcept { return _size; }
 
     T& front() { if (!_head) throw std::out_of_range("PooledList is empty"); return _head->value; }
+    const T& front() const { if (!_head) throw std::out_of_range("PooledList is empty"); return _head->value; }
     T& back()  { if (!_tail) throw std::out_of_range("PooledList is empty"); return _tail->value; }
+    const T& back() const { if (!_tail) throw std::out_of_range("PooledList is empty"); return _tail->value; }
 
     
     
@@ -387,7 +389,9 @@ public:
     std::size_t size() const noexcept { return _size; }
 
     T& front() { if (!_head) throw std::out_of_range("PooledList is empty"); return _head->value; }
+    const T& front() const { if (!_head) throw std::out_of_range("PooledList is empty"); return _head->value; }
     T& back()  { if (!_tail) throw std::out_of_range("PooledList is empty"); return _tail->value; }
+    const T& back() const { if (!_tail) throw std::out_of_range("PooledList is empty"); return _tail->value; }
 
     // -------- 插入 --------
     template <typename... Args>

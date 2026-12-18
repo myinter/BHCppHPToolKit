@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,6 +19,9 @@ inline std::size_t gcd(std::size_t a, std::size_t b) noexcept {
 }
 
 inline std::size_t lcm(std::size_t a, std::size_t b) noexcept {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
     return (a / gcd(a, b)) * b;
 }
 
@@ -59,15 +63,7 @@ inline std::size_t round_up_to_multiple(std::size_t value, std::size_t multiple)
 }
 
 inline std::size_t find_first_zero_bit(uint64_t value) noexcept {
-#if defined(__clang__) || defined(__GNUC__)
-    return static_cast<std::size_t>(__builtin_ctzll(~value));
-#else
-    std::size_t index = 0;
-    while ((value & (uint64_t(1) << index)) != 0) {
-        ++index;
-    }
-    return index;
-#endif
+    return static_cast<std::size_t>(std::countr_one(value));
 }
 
 } // namespace foudations

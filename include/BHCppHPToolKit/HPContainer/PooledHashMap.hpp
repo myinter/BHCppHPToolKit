@@ -268,7 +268,13 @@ public:
     }
 
     void max_load_factor(float value) noexcept {
-        _maxLoadFactor = value > 0.1f ? value : 0.1f;
+        if (!(value >= 0.1f)) {
+            _maxLoadFactor = 0.1f;
+        } else if (value > 0.9f) {
+            _maxLoadFactor = 0.9f;
+        } else {
+            _maxLoadFactor = value;
+        }
     }
 
     iterator begin() noexcept { return iterator(this, 0); }
@@ -414,7 +420,10 @@ public:
     void clear() noexcept {
         destroy_all_entries();
         if (_entries != nullptr && _bucketCount > 0) {
-            std::memset(_entries, 0, sizeof(Entry) * _bucketCount);
+            for (size_type i = 0; i < _bucketCount; ++i) {
+                _entries[i].state = Entry::Empty;
+                _entries[i].hash = 0;
+            }
         }
         _size = 0;
         _erasedCount = 0;
@@ -422,17 +431,27 @@ public:
 
     void reserve(size_type count) {
         if (count == 0) return;
-        const size_type required = static_cast<size_type>(static_cast<float>(count) / _maxLoadFactor) + 1;
+        const double needed = static_cast<double>(count) / static_cast<double>(_maxLoadFactor) + 1.0;
+        if (needed >= static_cast<double>(std::numeric_limits<size_type>::max())) {
+            throw std::bad_alloc();
+        }
+        const size_type required = static_cast<size_type>(needed);
         if (required > _bucketCount) {
             rehash(required);
         }
     }
 
     void rehash(size_type count) {
-        const size_type newBucketCount = normalize_bucket_count(std::max<size_type>(count, 8));
+        const size_type minBuckets = std::max<size_type>(count, 8);
+        if (minBuckets > (std::numeric_limits<size_type>::max() >> 1) + 1) {
+            throw std::bad_alloc();
+        }
+        const size_type newBucketCount = normalize_bucket_count(minBuckets);
+        if (newBucketCount == 0 || newBucketCount > std::numeric_limits<size_type>::max() / sizeof(Entry)) {
+            throw std::bad_alloc();
+        }
         BlockMemPool::ByteBlock newStorage = storagePool().allocate(sizeof(Entry) * newBucketCount, true);
         Entry* newEntries = reinterpret_cast<Entry*>(newStorage.bytes());
-        std::memset(newEntries, 0, sizeof(Entry) * newBucketCount);
 
         Entry* oldEntries = _entries;
         const size_type oldBucketCount = _bucketCount;
@@ -449,14 +468,25 @@ public:
             return;
         }
 
-        for (size_type i = 0; i < oldBucketCount; ++i) {
-            if (oldEntries[i].state != Entry::Occupied) {
-                continue;
-            }
+        size_type i = 0;
+        try {
+            for (; i < oldBucketCount; ++i) {
+                if (oldEntries[i].state != Entry::Occupied) {
+                    continue;
+                }
 
-            value_type* value = oldEntries[i].value_ptr();
-            insert_rehashed_value(std::move(*value), oldEntries[i].hash);
-            value->~value_type();
+                value_type* value = oldEntries[i].value_ptr();
+                insert_rehashed_value(std::move(*value), oldEntries[i].hash);
+                value->~value_type();
+                oldEntries[i].state = Entry::Empty;
+            }
+        } catch (...) {
+            for (; i < oldBucketCount; ++i) {
+                if (oldEntries[i].state == Entry::Occupied) {
+                    oldEntries[i].value_ptr()->~value_type();
+                }
+            }
+            throw;
         }
     }
 

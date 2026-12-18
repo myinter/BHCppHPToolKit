@@ -115,7 +115,7 @@ public:
         }
 
         node_type* node = it->second;
-        _index.erase(key);
+        _index.erase(it);
         _list.erase(node);
         return true;
     }

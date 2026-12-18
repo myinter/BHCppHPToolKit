@@ -83,7 +83,8 @@ private:
 
         BlockMemPool::ByteBlock newStorage = pool_instance().allocate(sizeof(Slot) * newCapacity, true);
         Slot* newBuffer = reinterpret_cast<Slot*>(newStorage.bytes());
-        initializeSlots(newBuffer, newCapacity);
+        const std::size_t actualCapacity = newStorage.byte_capacity() / sizeof(Slot);
+        initializeSlots(newBuffer, actualCapacity);
 
         for (std::size_t i = 0; i != _size; ++i) {
             const std::size_t oldIndex = (_head + i) % capacity();
@@ -147,7 +148,7 @@ public:
         if (capacity == 0) {
             throw std::invalid_argument("RWRingQueue capacity must be greater than 0");
         }
-        initializeSlots(_buffer, capacity);
+        initializeSlots(_buffer, this->capacity());
     }
 
     ~RWRingQueue() {

@@ -3,10 +3,23 @@
 #ifndef BHCPPHPTOOLKIT_BHLOCKS_HPP
 #define BHCPPHPTOOLKIT_BHLOCKS_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <thread>
+
+namespace bh_lock_detail {
+inline void cpuPause() noexcept {
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    asm volatile("yield" ::: "memory");
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#endif
+}
+} // namespace bh_lock_detail
 
 template <typename T>
 inline T wrap20(T value) {
@@ -33,6 +46,8 @@ template<typename Derived>
 class SpinLockBase {
 
 protected:
+    static constexpr uint32_t kMaxSleepMicros = 500;
+
     std::atomic<bool> flag;  // 原子标志位 / Atomic flag
 
     uint32_t _maxSpinCount;  // 自旋次数 / Spin count
@@ -45,35 +60,45 @@ protected:
         uint32_t actualSleepMicros = 0;
 
         while (true) {
-            // 尝试获得锁 / Try to acquire lock
-            bool expected = false;
-            if (flag.compare_exchange_weak(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
-                return;
+            // TTAS: 先只读尝试，避免持续 RFO 缓存行争用
+            if (!flag.load(std::memory_order_relaxed)) {
+                bool expected = false;
+                if (flag.compare_exchange_weak(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+                    return;
+                }
             }
 
             // 自旋 / Spin
-            if (++spins < _maxSpinCount)
+            if (spins < _maxSpinCount) {
+                ++spins;
+                bh_lock_detail::cpuPause();
                 continue;
+            }
 
-            // 自旋次数过多 让出CPU / If spinned to many circles,then Yield CPU
-            if (++yields < _maxYieldCount) {
+            // 自旋次数过多 让出CPU / If spinned too many cycles, then Yield CPU
+            if (yields < _maxYieldCount) {
+                ++yields;
                 std::this_thread::yield();
                 continue;
             }
 
             if (_needSleep) {
-                actualSleepMicros += _sleepMicros;
-                actualSleepMicros = wrap16(actualSleepMicros);
-
-                // 循环等待次数实在太多，微休眠 / If loop ran to many time,sleep briefly.
+                actualSleepMicros = std::min(actualSleepMicros + _sleepMicros, kMaxSleepMicros);
+                // 循环等待次数实在太多，有界微休眠 / Bounded brief sleep to prevent tail-latency cliffs
                 std::this_thread::sleep_for(std::chrono::microseconds(actualSleepMicros));
+            } else {
+                std::this_thread::yield();
             }
         }
     }
 
 public:
     SpinLockBase(bool needSleep = true, int spin = 5, int yield = 8, int sleep_us = 3)
-        : flag(false), _maxSpinCount(spin), _maxYieldCount(yield), _sleepMicros(sleep_us), _needSleep(needSleep) {}
+        : flag(false),
+          _maxSpinCount(spin > 0 ? static_cast<uint32_t>(spin) : 0u),
+          _maxYieldCount(yield > 0 ? static_cast<uint32_t>(yield) : 0u),
+          _sleepMicros(sleep_us > 0 ? static_cast<uint32_t>(sleep_us) : 1u),
+          _needSleep(needSleep) {}
 
     void unlock() { flag.store(false, std::memory_order_release); }  // 解锁 / Unlock
 };
@@ -106,26 +131,47 @@ public:
 };
 
 // ================= RWSmartLock 智能自旋读写锁 / Intelligent Spin-Based Read-Write Lock =================
-// Local fix: combine writer admission and reader count into one atomic word.
-// The upstream check-then-increment allowed a reader to enter after a writer.
-class RWSmartLock : public SpinLockBase<RWSmartLock> {
+// Local fix: combine writer admission and reader count into one atomic word,
+// and avoid inheriting SpinLockBase::unlock() which would corrupt lock state.
+class RWSmartLock {
     static constexpr uint32_t WRITER = uint32_t{1} << 31;
     std::atomic<uint32_t> state{0};
+    uint32_t _maxSpinCount;
+    uint32_t _maxYieldCount;
+    uint32_t _sleepMicros;
+    bool _needSleep;
+
     void backoff(uint32_t& attempts) const {
-        if (++attempts < _maxSpinCount) return;
-        if (attempts < _maxSpinCount + _maxYieldCount) { std::this_thread::yield(); return; }
+        if (attempts < _maxSpinCount) {
+            ++attempts;
+            bh_lock_detail::cpuPause();
+            return;
+        }
+        if (attempts < _maxSpinCount + _maxYieldCount) {
+            ++attempts;
+            std::this_thread::yield();
+            return;
+        }
         if (_needSleep) std::this_thread::sleep_for(std::chrono::microseconds(_sleepMicros));
         else std::this_thread::yield();
     }
 public:
-    using SpinLockBase::SpinLockBase;
+    explicit RWSmartLock(bool needSleep = true, int spin = 5, int yield = 8, int sleep_us = 3)
+        : _maxSpinCount(spin > 0 ? static_cast<uint32_t>(spin) : 0u),
+          _maxYieldCount(yield > 0 ? static_cast<uint32_t>(yield) : 0u),
+          _sleepMicros(sleep_us > 0 ? static_cast<uint32_t>(sleep_us) : 1u),
+          _needSleep(needSleep) {}
+
     void readLock() {
         uint32_t attempts = 0;
         for (;;) {
             uint32_t current = state.load(std::memory_order_relaxed);
-            if (!(current & WRITER) && current < WRITER - 1 &&
-                state.compare_exchange_weak(current, current + 1,
+            if (!(current & WRITER) && current < WRITER - 1) {
+                if (state.compare_exchange_weak(current, current + 1,
                     std::memory_order_acquire, std::memory_order_relaxed)) return;
+                bh_lock_detail::cpuPause();
+                continue;
+            }
             backoff(attempts);
         }
     }
@@ -141,7 +187,7 @@ public:
         attempts = 0;
         while ((state.load(std::memory_order_acquire) & ~WRITER) != 0) backoff(attempts);
     }
-    void writeUnlock() { state.fetch_and(~WRITER, std::memory_order_release); }
+    void writeUnlock() { state.store(0, std::memory_order_release); }
 };
 
 // ================= RecursiveSmartLock 递归自旋锁 =================

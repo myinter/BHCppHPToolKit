@@ -307,16 +307,28 @@ inline void setThreadPriority(std::thread &t, ThreadPriority p) {
     }
     SetThreadPriority(t.native_handle(), pri);
 #elif defined(__linux__) || defined(__APPLE__)
-    sched_param sch;
-    int policy;
-    pthread_getschedparam(pthread_self(), &policy, &sch);
+    sched_param sch{};
+    int policy = SCHED_OTHER;
+    pthread_getschedparam(t.native_handle(), &policy, &sch);
     switch (p) {
-        case ThreadPriority::UI: sch.sched_priority = sched_get_priority_max(SCHED_FIFO); break;
-        case ThreadPriority::High: sch.sched_priority = (sched_get_priority_max(SCHED_FIFO) * 3) / 4; break;
-        case ThreadPriority::Normal: sch.sched_priority = 0; break;
-        case ThreadPriority::Background: sch.sched_priority = sched_get_priority_min(SCHED_FIFO); break;
+        case ThreadPriority::UI:
+            policy = SCHED_FIFO;
+            sch.sched_priority = sched_get_priority_max(SCHED_FIFO);
+            break;
+        case ThreadPriority::High:
+            policy = SCHED_FIFO;
+            sch.sched_priority = (sched_get_priority_max(SCHED_FIFO) * 3) / 4;
+            break;
+        case ThreadPriority::Normal:
+            policy = SCHED_OTHER;
+            sch.sched_priority = 0;
+            break;
+        case ThreadPriority::Background:
+            policy = SCHED_OTHER;
+            sch.sched_priority = 0;
+            break;
     }
-    pthread_setschedparam(t.native_handle(), SCHED_FIFO, &sch);
+    pthread_setschedparam(t.native_handle(), policy, &sch);
 #else
     (void)t;
     (void)p;
@@ -326,9 +338,11 @@ inline void setThreadPriority(std::thread &t, ThreadPriority p) {
 // 将某个线程绑定到某个CPU核心 / Bind a thread to a specific CPU core
 inline bool bindThreadToCPU(std::thread &t, unsigned int cpuIndex) {
 #ifdef _WIN32
+    if (cpuIndex >= sizeof(DWORD_PTR) * 8) return false;
     DWORD_PTR mask = static_cast<DWORD_PTR>(1) << cpuIndex;
     return SetThreadAffinityMask(t.native_handle(), mask) != 0;
 #elif defined(__linux__)
+    if (cpuIndex >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpuIndex, &cpuset);
@@ -351,9 +365,11 @@ inline bool bindThreadToCPU(std::thread &t, unsigned int cpuIndex) {
 // 将当前线程绑定到某个CPU核心 / Bind the current thread to a specific CPU core
 inline bool bindCurrentThreadToCPU(unsigned int cpuIndex) {
 #ifdef _WIN32
+    if (cpuIndex >= sizeof(DWORD_PTR) * 8) return false;
     DWORD_PTR mask = static_cast<DWORD_PTR>(1) << cpuIndex;
     return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
 #elif defined(__linux__)
+    if (cpuIndex >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpuIndex, &cpuset);

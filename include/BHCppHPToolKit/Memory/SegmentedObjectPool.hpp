@@ -31,6 +31,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
+#include <thread>
 
 // ----------------------------
 // SegmentedObjectPool 定义 / Definition
@@ -51,16 +53,28 @@ class SegmentedObjectPool {
     // 用于线程安全场景的自旋锁 Spin lock for thread-safe scenarios
     // 用于确保对象回收的线程安全 Used to ensure thread safety for object recycling
     struct SpinLock {
-        std::atomic_flag flag = ATOMIC_FLAG_INIT;
+        std::atomic<bool> flag{false};
         inline void lock() noexcept {
-            while (flag.test_and_set(std::memory_order_acquire)) {
+            unsigned spins = 0;
+            for (;;) {
+                if (!flag.load(std::memory_order_relaxed) &&
+                    !flag.exchange(true, std::memory_order_acquire)) {
+                    return;
+                }
+                if (spins < 16) {
+                    ++spins;
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-                __builtin_ia32_pause();
+                    __builtin_ia32_pause();
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+                    asm volatile("yield" ::: "memory");
 #endif
+                } else {
+                    std::this_thread::yield();
+                }
             }
         }
         inline void unlock() noexcept {
-            flag.clear(std::memory_order_release);
+            flag.store(false, std::memory_order_release);
         }
     };
 
@@ -130,17 +144,31 @@ public:
     // =============================================================
     // 🔒 线程安全 API（池内部同步）
     // Thread-safe API (internal synchronization within the pool)
+    // Construct and destroy outside the pool lock to avoid re-entrancy deadlocks.
     // =============================================================
     template <class... Args>
     T* atomic_allocate(Args&&... args) {
-        LockGuard g(lock_);
-        return allocate(std::forward<Args>(args)...);
+        void* slot = nullptr;
+        {
+            LockGuard g(lock_);
+            slot = takeSlot();
+        }
+        try {
+            auto* object = new (slot) T(std::forward<Args>(args)...);
+            object->mark_in_use();
+            return object;
+        } catch (...) {
+            LockGuard g(lock_);
+            returnSlot(slot);
+            throw;
+        }
     }
 
     void atomic_deallocate(T* p) noexcept {
         if (!p) return;
+        p->~T();
         LockGuard g(lock_);
-        deallocate(p);
+        returnSlot(p);
     }
 
     void atomic_clear() noexcept {
@@ -210,22 +238,33 @@ private:
     }
 
     void add_segment_() {
-        if (segments_.empty()) {
-            next_pages_hint_ = pages_per_segment_base_;
-        } else {
-            double target = static_cast<double>(next_pages_hint_) * growth_factor_;
-            std::size_t pages = static_cast<std::size_t>(target);
-            if (pages < next_pages_hint_ + pages_per_segment_base_)
-                pages = next_pages_hint_ + pages_per_segment_base_;
-            std::size_t rem = pages % pages_per_segment_base_;
-            if (rem) pages += (pages_per_segment_base_ - rem);
-            next_pages_hint_ = pages;
+        std::size_t nextPages = pages_per_segment_base_;
+        if (!segments_.empty()) {
+            if (growth_factor_ > 1.0) {
+                double target = static_cast<double>(next_pages_hint_) * growth_factor_;
+                std::size_t pages = target >= static_cast<double>(std::numeric_limits<std::size_t>::max())
+                    ? std::numeric_limits<std::size_t>::max()
+                    : static_cast<std::size_t>(target);
+                if (pages < next_pages_hint_) pages = next_pages_hint_;
+                if (pages < pages_per_segment_base_) pages = pages_per_segment_base_;
+                std::size_t rem = pages % pages_per_segment_base_;
+                if (rem && pages <= std::numeric_limits<std::size_t>::max() - (pages_per_segment_base_ - rem)) {
+                    pages += (pages_per_segment_base_ - rem);
+                }
+                nextPages = pages;
+            } else {
+                nextPages = pages_per_segment_base_;
+            }
         }
-        const std::size_t seg_bytes = next_pages_hint_ * page_size_;
+        if (nextPages > std::numeric_limits<std::size_t>::max() / page_size_) {
+            throw std::bad_alloc();
+        }
+        const std::size_t seg_bytes = nextPages * page_size_;
         const std::size_t capacity = seg_bytes / slot_size_;
         unsigned char* raw = static_cast<unsigned char*>(allocateStorage(seg_bytes));
         try {
             segments_.emplace_back(raw, capacity);
+            next_pages_hint_ = nextPages;
         } catch (...) {
             freeStorage(raw);
             throw;
@@ -350,6 +389,7 @@ public:
     template <class U>
     void reset(U* ptr,
                typename std::enable_if<std::is_convertible<U*, T*>::value>::type* = nullptr) {
+        if (ptr_ == ptr) return;
         PooledSharedPtr temp = adopt(ptr);
         swap(temp);
     }
@@ -424,9 +464,7 @@ struct RefCountedPooledObject {
 
     template <class... Args>
     static PooledSharedPtr<Derived> make_shared(Args&&... args) {
-        Derived* obj = SegmentedObjectPool<Derived>::instance().allocate(std::forward<Args>(args)...);
-        obj->init_shared_owner_count_();
-        return PooledSharedPtr<Derived>::adopt(obj);
+        return atomic_make_shared(std::forward<Args>(args)...);
     }
 
     template <class... Args>

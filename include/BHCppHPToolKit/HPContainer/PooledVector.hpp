@@ -152,6 +152,9 @@ public:
         if (newCapacity <= _capacity) {
             return;
         }
+        if (newCapacity > std::numeric_limits<size_type>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
 
         auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * newCapacity, sizeof(T)));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
@@ -204,7 +207,7 @@ public:
         destroy_elements(0, _size);
         _storage = std::move(newStorage);
         _data = newData;
-        _capacity = _size;
+        _capacity = _storage.byte_capacity() / sizeof(T);
     }
 
     void clear() noexcept {
@@ -260,12 +263,11 @@ public:
             return end();
         }
 
-        _data[index].~T();
         for (size_type i = index; i + 1 < _size; ++i) {
-            new (_data + i) T(std::move_if_noexcept(_data[i + 1]));
-            _data[i + 1].~T();
+            _data[i] = std::move_if_noexcept(_data[i + 1]);
         }
         --_size;
+        _data[_size].~T();
         return begin() + index;
     }
 
@@ -305,7 +307,12 @@ private:
         if (_size < _capacity) {
             return;
         }
-        reserve(_capacity == 0 ? 1 : (_capacity * 2));
+        const size_type nextCapacity = _capacity == 0
+            ? 1
+            : (_capacity > std::numeric_limits<size_type>::max() / 2
+                ? std::numeric_limits<size_type>::max()
+                : _capacity * 2);
+        reserve(nextCapacity);
     }
 
     void destroy_elements(size_type from, size_type to) noexcept {

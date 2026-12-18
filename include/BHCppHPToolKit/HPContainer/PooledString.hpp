@@ -76,6 +76,7 @@ public:
     std::string_view view() const noexcept { return {data(), size_}; }
     operator std::string_view() const noexcept { return view(); }
     char operator[](size_type i) const noexcept { return data()[i]; }
+    char& operator[](size_type i) { return data()[i]; }
 
     void clear() noexcept {
         size_ = 0;
@@ -137,7 +138,9 @@ public:
     }
 
     friend PooledString operator+(std::string_view left, const PooledString& right) {
-        PooledString result(left, *right.pool_);
+        PooledString result(*right.pool_);
+        result.reserve(left.size() + right.size());
+        result.append(left);
         result.append(right.view());
         return result;
     }
