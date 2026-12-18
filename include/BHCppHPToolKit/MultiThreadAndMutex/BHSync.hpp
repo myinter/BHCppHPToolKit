@@ -257,17 +257,22 @@ public:
     }
 
     // 执行阻塞型重 I/O 任务（免 co_await）：
-    // blockingFn 会自动卸载到内部后台阻塞执行器运行，期间当前工作线程的协程挂起并立即让出线程，
-    // 让同线程上的其他普通任务或协程继续执行；blockingFn 完成后自动切回原工作线程执行 onComplete(result)。
+    // 若在当前 BHGCDController 的工作线程内调用（例如在 enqueue 闭包中），协程与完成回调均绑定到该原发起线程；
+    // 若在外部线程调用，则绑定到一个固定的工作线程，协程与 onComplete 均在该同一工作线程上执行。
+    // blockingFn 会自动卸载到内部后台阻塞执行器运行，期间当前工作线程挂起并立即让出给同线程的其他任务或协程。
     //
     // Execute a blocking / heavy-I/O task without requiring co_await:
-    // blockingFn is automatically offloaded to an internal background blocking runner while the
-    // worker's coroutine suspends and immediately yields the worker thread to other queued tasks
-    // or coroutines on the same thread; once blockingFn finishes, onComplete(result) resumes on
-    // the original worker thread.
+    // When called from a worker thread of this BHGCDController (e.g. inside an enqueue closure),
+    // both the coroutine and onComplete are pinned to that exact issuing worker thread; when called
+    // from an external thread, they are pinned to a single assigned worker thread.
+    // blockingFn is offloaded to an internal background runner while the worker thread yields
+    // immediately to other tasks or coroutines on the same thread.
     template <typename BlockingFn, typename OnComplete>
     void execBlocking(BlockingFn&& blockingFn, OnComplete&& onComplete) {
-        const size_t idx = _nextBlockingWorker.fetch_add(1, std::memory_order_relaxed) % _workers.size();
+        if (_workers.empty()) return;
+        const size_t idx = (_currentController == this)
+            ? _currentWorkerIdx
+            : (_nextBlockingWorker.fetch_add(1, std::memory_order_relaxed) % _workers.size());
         execBlockingOnThread(idx, std::forward<BlockingFn>(blockingFn), std::forward<OnComplete>(onComplete));
     }
 
@@ -610,6 +615,8 @@ private:
     SmartLock _blockingInitLock;
     std::unique_ptr<BlockingRunner> _blockingRunner;
     std::atomic<size_t> _nextBlockingWorker{0};
+    inline static thread_local BHGCDController* _currentController = nullptr;
+    inline static thread_local size_t _currentWorkerIdx = 0;
     const ThreadPriority poolPriority;
 
     static void runTaskSafely(const std::function<void()>& func) {
@@ -707,6 +714,20 @@ private:
     }
 
     void workLoop(size_t workerIdx) {
+        struct CurrentWorkerGuard {
+            BHGCDController* prevController;
+            size_t prevIdx;
+            CurrentWorkerGuard(BHGCDController* self, size_t idx) noexcept
+                : prevController(_currentController), prevIdx(_currentWorkerIdx) {
+                _currentController = self;
+                _currentWorkerIdx = idx;
+            }
+            ~CurrentWorkerGuard() noexcept {
+                _currentController = prevController;
+                _currentWorkerIdx = prevIdx;
+            }
+        } workerGuard(this, workerIdx);
+
         auto& self = *_workers[workerIdx];
         for (;;) {
             TaskItem task;
