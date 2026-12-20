@@ -38,6 +38,26 @@ public:
     PooledMap() = default;
     ~PooledMap() { clear(root); }
 
+    PooledMap(const PooledMap&) = delete;
+    PooledMap& operator=(const PooledMap&) = delete;
+
+    PooledMap(PooledMap&& other) noexcept
+        : root(other.root), size_(other.size_) {
+        other.root = nullptr;
+        other.size_ = 0;
+    }
+
+    PooledMap& operator=(PooledMap&& other) noexcept {
+        if (this != &other) {
+            clear(root);
+            root = other.root;
+            size_ = other.size_;
+            other.root = nullptr;
+            other.size_ = 0;
+        }
+        return *this;
+    }
+
     // ---------- 公共接口 / Public interface ----------
 
     /**

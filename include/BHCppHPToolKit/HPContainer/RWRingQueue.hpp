@@ -54,31 +54,58 @@ private:
         return pool;
     }
 
-    std::size_t nextIndex(std::size_t index) const noexcept {
-        return (index + 1) % capacity();
+    struct ReadGuard {
+        RWSmartLock& lock;
+        explicit ReadGuard(RWSmartLock& l) : lock(l) { lock.readLock(); }
+        ~ReadGuard() noexcept { lock.readUnlock(); }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+    };
+
+    struct WriteGuard {
+        RWSmartLock& lock;
+        explicit WriteGuard(RWSmartLock& l) : lock(l) { lock.writeLock(); }
+        ~WriteGuard() noexcept { lock.writeUnlock(); }
+        WriteGuard(const WriteGuard&) = delete;
+        WriteGuard& operator=(const WriteGuard&) = delete;
+    };
+
+    std::size_t capacityUnlocked() const noexcept {
+        return _storage.byte_capacity() / sizeof(Slot);
     }
 
-    void destroySlot(std::size_t index) {
+    std::size_t nextIndex(std::size_t index) const noexcept {
+        return (index + 1) % capacityUnlocked();
+    }
+
+    void destroySlot(std::size_t index) noexcept {
         if (_buffer != nullptr && _buffer[index].occupied) {
             _buffer[index].value_ptr()->~T();
             _buffer[index].occupied = false;
         }
     }
 
-    void initializeSlots(Slot* slots, std::size_t slotCount) {
+    void initializeSlots(Slot* slots, std::size_t slotCount) noexcept {
         for (std::size_t i = 0; i < slotCount; ++i) {
             new (slots + i) Slot();
         }
     }
 
     void ensureCapacity(std::size_t minCapacity) {
-        if (capacity() >= minCapacity) {
+        const std::size_t currentCapacity = capacityUnlocked();
+        if (currentCapacity >= minCapacity) {
             return;
         }
 
-        std::size_t newCapacity = capacity() == 0 ? 1 : capacity();
+        std::size_t newCapacity = currentCapacity == 0 ? 1 : currentCapacity;
         while (newCapacity < minCapacity) {
+            if (newCapacity > std::numeric_limits<std::size_t>::max() / 2) {
+                throw std::bad_alloc();
+            }
             newCapacity *= 2;
+        }
+        if (newCapacity > std::numeric_limits<std::size_t>::max() / sizeof(Slot)) {
+            throw std::bad_alloc();
         }
 
         BlockMemPool::ByteBlock newStorage = pool_instance().allocate(sizeof(Slot) * newCapacity, true);
@@ -86,10 +113,24 @@ private:
         const std::size_t actualCapacity = newStorage.byte_capacity() / sizeof(Slot);
         initializeSlots(newBuffer, actualCapacity);
 
+        // 先完整构造新存储中的全部元素，异常时仅清理新存储，保证原队列完好无损。
+        std::size_t constructed = 0;
+        try {
+            for (; constructed != _size; ++constructed) {
+                const std::size_t oldIndex = (_head + constructed) % currentCapacity;
+                new (newBuffer[constructed].value_ptr()) T(std::move_if_noexcept(*_buffer[oldIndex].value_ptr()));
+                newBuffer[constructed].occupied = true;
+            }
+        } catch (...) {
+            for (std::size_t j = 0; j < constructed; ++j) {
+                newBuffer[j].value_ptr()->~T();
+                newBuffer[j].occupied = false;
+            }
+            throw;
+        }
+
         for (std::size_t i = 0; i != _size; ++i) {
-            const std::size_t oldIndex = (_head + i) % capacity();
-            new (newBuffer[i].value_ptr()) T(std::move(*_buffer[oldIndex].value_ptr()));
-            newBuffer[i].occupied = true;
+            const std::size_t oldIndex = (_head + i) % currentCapacity;
             destroySlot(oldIndex);
         }
 
@@ -100,23 +141,42 @@ private:
     }
 
     template<typename ValueType>
-    bool pushValue(ValueType&& value) {
-        _lock.writeLock();
+    void overwriteTailLocked(ValueType&& temp) {
+        if constexpr (std::is_nothrow_move_assignable_v<T>) {
+            // 原位无异常移动赋值：旧元素无需提前析构，具备强异常保证。
+            *_buffer[_tail].value_ptr() = std::move(temp);
+            _buffer[_tail].occupied = true;
+            _tail = nextIndex(_tail);
+            _head = _tail;
+        } else {
+            destroySlot(_tail);
+            try {
+                new (_buffer[_tail].value_ptr()) T(std::move(temp));
+            } catch (...) {
+                // 旧槽位已销毁且新元素构造失败：前移 _head 并递减 _size，保持 _tail 指向空槽与不变量一致。
+                _head = nextIndex(_head);
+                --_size;
+                throw;
+            }
+            _buffer[_tail].occupied = true;
+            _tail = nextIndex(_tail);
+            _head = _tail;
+        }
+    }
 
-        if (_size == capacity()) {
+    template<typename ValueType>
+    bool pushValue(ValueType&& value) {
+        WriteGuard guard(_lock);
+
+        if (_size == capacityUnlocked()) {
             if (_autoExpand) {
-                ensureCapacity(capacity() + 1);
-            } else if (_overwriteWhenFull == false) {
-                _lock.writeUnlock();
+                ensureCapacity(capacityUnlocked() + 1);
+            } else if (!_overwriteWhenFull) {
                 return false;
             } else {
-                destroySlot(_tail);
-                new (_buffer[_tail].value_ptr()) T(std::forward<ValueType>(value));
-                _buffer[_tail].occupied = true;
-                _tail = nextIndex(_tail);
-                _head = _tail;
-
-                _lock.writeUnlock();
+                // 先构造临时值，确保抛异常时不会破坏原有槽位与 _size 不变量。
+                T temp(std::forward<ValueType>(value));
+                overwriteTailLocked(std::move(temp));
                 return true;
             }
         }
@@ -125,8 +185,6 @@ private:
         _buffer[_tail].occupied = true;
         _tail = nextIndex(_tail);
         ++_size;
-
-        _lock.writeUnlock();
         return true;
     }
 
@@ -161,40 +219,38 @@ public:
     RWRingQueue& operator=(RWRingQueue&&) = delete;
 
     std::size_t capacity() const noexcept {
-        return _storage.byte_capacity() / sizeof(Slot);
+        ReadGuard guard(_lock);
+        return capacityUnlocked();
     }
 
     bool overwriteWhenFull() const noexcept {
+        ReadGuard guard(_lock);
         return _overwriteWhenFull;
     }
 
     bool autoExpand() const noexcept {
+        ReadGuard guard(_lock);
         return _autoExpand;
     }
 
     void setOverwriteWhenFull(bool overwrite) {
-        _lock.writeLock();
+        WriteGuard guard(_lock);
         _overwriteWhenFull = overwrite;
-        _lock.writeUnlock();
     }
 
     void setAutoExpand(bool autoExpand) {
-        _lock.writeLock();
+        WriteGuard guard(_lock);
         _autoExpand = autoExpand;
-        _lock.writeUnlock();
     }
 
     void reserve(std::size_t requestedCapacity) {
-        _lock.writeLock();
+        WriteGuard guard(_lock);
         ensureCapacity(requestedCapacity);
-        _lock.writeUnlock();
     }
 
     std::size_t size() const noexcept {
-        _lock.readLock();
-        std::size_t currentSize = _size;
-        _lock.readUnlock();
-        return currentSize;
+        ReadGuard guard(_lock);
+        return _size;
     }
 
     bool empty() const noexcept {
@@ -202,10 +258,8 @@ public:
     }
 
     bool full() const noexcept {
-        _lock.readLock();
-        bool isFull = (_size == capacity());
-        _lock.readUnlock();
-        return isFull;
+        ReadGuard guard(_lock);
+        return _size == capacityUnlocked();
     }
 
     template<typename ValueType>
@@ -215,22 +269,16 @@ public:
 
     template<typename... Args>
     bool emplace(Args&&... args) {
-        _lock.writeLock();
+        WriteGuard guard(_lock);
 
-        if (_size == capacity()) {
+        if (_size == capacityUnlocked()) {
             if (_autoExpand) {
-                ensureCapacity(capacity() + 1);
-            } else if (_overwriteWhenFull == false) {
-                _lock.writeUnlock();
+                ensureCapacity(capacityUnlocked() + 1);
+            } else if (!_overwriteWhenFull) {
                 return false;
             } else {
-                destroySlot(_tail);
-                new (_buffer[_tail].value_ptr()) T(std::forward<Args>(args)...);
-                _buffer[_tail].occupied = true;
-                _tail = nextIndex(_tail);
-                _head = _tail;
-
-                _lock.writeUnlock();
+                T temp(std::forward<Args>(args)...);
+                overwriteTailLocked(std::move(temp));
                 return true;
             }
         }
@@ -239,16 +287,13 @@ public:
         _buffer[_tail].occupied = true;
         _tail = nextIndex(_tail);
         ++_size;
-
-        _lock.writeUnlock();
         return true;
     }
 
     bool try_pop(T& out) {
-        _lock.writeLock();
+        WriteGuard guard(_lock);
 
         if (_size == 0) {
-            _lock.writeUnlock();
             return false;
         }
 
@@ -256,26 +301,22 @@ public:
         destroySlot(_head);
         _head = nextIndex(_head);
         --_size;
-
-        _lock.writeUnlock();
         return true;
     }
 
     bool front_copy(T& out) const {
-        _lock.readLock();
+        ReadGuard guard(_lock);
 
         if (_size == 0) {
-            _lock.readUnlock();
             return false;
         }
 
         out = *_buffer[_head].value_ptr();
-        _lock.readUnlock();
         return true;
     }
 
     std::size_t pop_batch(PooledVector<T>& out, std::size_t maxCount) {
-        _lock.writeLock();
+        WriteGuard guard(_lock);
 
         const std::size_t actualCount = (_size < maxCount) ? _size : maxCount;
         out.reserve(out.size() + actualCount);
@@ -284,16 +325,14 @@ public:
             out.push_back(std::move(*_buffer[_head].value_ptr()));
             destroySlot(_head);
             _head = nextIndex(_head);
+            --_size;
         }
 
-        _size -= actualCount;
-
-        _lock.writeUnlock();
         return actualCount;
     }
 
     PooledVector<T> snapshot() const {
-        _lock.readLock();
+        ReadGuard guard(_lock);
 
         PooledVector<T> result;
         result.reserve(_size);
@@ -304,21 +343,19 @@ public:
             index = nextIndex(index);
         }
 
-        _lock.readUnlock();
         return result;
     }
 
     void clear() {
-        _lock.writeLock();
+        WriteGuard guard(_lock);
 
-        for (std::size_t i = 0; i < capacity(); ++i) {
+        const std::size_t cap = capacityUnlocked();
+        for (std::size_t i = 0; i < cap; ++i) {
             destroySlot(i);
         }
 
         _head = 0;
         _tail = 0;
         _size = 0;
-
-        _lock.writeUnlock();
     }
 };

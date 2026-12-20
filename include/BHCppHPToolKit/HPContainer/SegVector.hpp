@@ -15,12 +15,12 @@
 
 #pragma once
 #include "../MultiPlatforms/PlatformMemory.hpp"
+#include "../Memory/BlockMemPool.hpp"
 #include <cassert>
 #include <algorithm>
-#include <stack>
-#include <chrono>
-#include <vector>
-#include <iostream>
+#include <limits>
+#include <new>
+#include <type_traits>
 #include <atomic>
 
 // 获取系统页面大小 / Get system page size
@@ -28,7 +28,17 @@ inline size_t getPageSize() {
     return multi_platforms::os_page_size();
 }
 
-// 计算page size对应的shift值 / calculate shift from page size
+// 向下取整到 2 的幂，最小值为 1 / Round down to power of two (minimum 1)
+inline size_t roundDownPowerOfTwo(size_t value) noexcept {
+    if (value <= 1) return 1;
+    size_t result = 1;
+    while (result <= (value >> 1)) {
+        result <<= 1;
+    }
+    return result;
+}
+
+// 计算page size对应的shift值 / calculate shift from power-of-two segment size
 inline size_t getSegmentShift(size_t segmentSize) {
     size_t shift = 0;
     while ((1ULL << shift) < segmentSize) ++shift;
@@ -43,99 +53,189 @@ template<typename T>
 class SegmentVector {
 private:
     struct ControlBlock {
+        BlockMemPool* pool;
+        BlockMemPool::ByteBlock selfBlock;
+        BlockMemPool::ByteBlock segmentsBlock;
+        BlockMemPool::ByteBlock segmentHandlesBlock;
         T** segments;
+        BlockMemPool::ByteBlock* segmentHandles;
         size_t size;
         size_t segmentCount;
         size_t segmentCapacity;
         size_t segmentSize;
         size_t capacity;   // 缓存容量，避免每次乘法 / cached capacity
         std::atomic<size_t> refCount;
+
+        ControlBlock(BlockMemPool* p, BlockMemPool::ByteBlock self) noexcept
+            : pool(p),
+              selfBlock(std::move(self)),
+              segments(nullptr),
+              segmentHandles(nullptr),
+              size(0),
+              segmentCount(0),
+              segmentCapacity(0),
+              segmentSize(0),
+              capacity(0),
+              refCount(1) {}
     };
 
-    ControlBlock* ctrl;
-    static std::stack<T*> _freeSegments;
+    ControlBlock* ctrl = nullptr;
+    BlockMemPool* _defaultPool = nullptr;
 
-    static T** allocateSegmentArray(size_t count) {
-        return new T*[count];
+    BlockMemPool& defaultPool() const noexcept {
+        return _defaultPool ? *_defaultPool : BlockMemPool::global();
     }
 
-    static T* allocateSegment(size_t segmentSize) {
-        if (!_freeSegments.empty()) {
-            T* seg = _freeSegments.top();
-            _freeSegments.pop();
-            return seg;
+    static ControlBlock* createControlBlock(BlockMemPool& pool, size_t segCap, size_t segSize) {
+        if (segCap > std::numeric_limits<size_t>::max() / sizeof(T*) ||
+            segCap > std::numeric_limits<size_t>::max() / sizeof(BlockMemPool::ByteBlock)) {
+            throw std::bad_alloc();
         }
-        return new T[segmentSize];
+        auto selfBlock = pool.allocate(sizeof(ControlBlock));
+        auto* c = new (selfBlock.bytes()) ControlBlock(&pool, std::move(selfBlock));
+        try {
+            c->segmentsBlock = pool.allocate(sizeof(T*) * segCap);
+            c->segmentHandlesBlock = pool.allocate(sizeof(BlockMemPool::ByteBlock) * segCap);
+            c->segments = reinterpret_cast<T**>(c->segmentsBlock.bytes());
+            c->segmentHandles = reinterpret_cast<BlockMemPool::ByteBlock*>(c->segmentHandlesBlock.bytes());
+            for (size_t i = 0; i < segCap; ++i) {
+                new (c->segmentHandles + i) BlockMemPool::ByteBlock();
+                c->segments[i] = nullptr;
+            }
+            c->segmentCapacity = segCap;
+            c->segmentSize = segSize;
+        } catch (...) {
+            auto self = std::move(c->selfBlock);
+            c->~ControlBlock();
+            throw;
+        }
+        return c;
     }
 
-    static void recycleSegment(T* seg) {
-        _freeSegments.push(seg);
+    static void destroySegmentElements(T* seg, size_t count) noexcept {
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            for (size_t i = 0; i < count; ++i) {
+                seg[i].~T();
+            }
+        }
     }
 
-    static void freeControlBlock(ControlBlock* c) {
+    static BlockMemPool::ByteBlock allocateSegment(BlockMemPool& pool, size_t segmentSize, T*& outPtr) {
+        if (segmentSize > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
+        auto segBlock = pool.allocate(sizeof(T) * segmentSize);
+        T* seg = reinterpret_cast<T*>(segBlock.bytes());
+        size_t constructed = 0;
+        try {
+            for (; constructed < segmentSize; ++constructed) {
+                new (seg + constructed) T();
+            }
+        } catch (...) {
+            destroySegmentElements(seg, constructed);
+            throw;
+        }
+        outPtr = seg;
+        return segBlock;
+    }
+
+    static void freeControlBlock(ControlBlock* c) noexcept {
+        if (!c) return;
         for (size_t i = 0; i < c->segmentCount; ++i) {
-            recycleSegment(c->segments[i]);
+            if (c->segments[i]) {
+                destroySegmentElements(c->segments[i], c->segmentSize);
+            }
         }
-        delete[] c->segments;
-        delete c;
+        for (size_t i = 0; i < c->segmentCapacity; ++i) {
+            c->segmentHandles[i].~Block();
+        }
+        auto self = std::move(c->selfBlock);
+        c->~ControlBlock();
     }
 
     ControlBlock* deepCopy(ControlBlock* other) {
-        ControlBlock* c = new ControlBlock();
+        BlockMemPool& pool = other->pool ? *other->pool : defaultPool();
+        ControlBlock* c = createControlBlock(pool, other->segmentCapacity, other->segmentSize);
         c->size = other->size;
-        c->segmentCount = other->segmentCount;
-        c->segmentCapacity = other->segmentCapacity;
-        c->segmentSize = other->segmentSize;
         c->capacity = other->capacity;
-        c->refCount = 1;
-
-        c->segments = allocateSegmentArray(c->segmentCapacity);
-        for (size_t i = 0; i < c->segmentCount; ++i) {
-            c->segments[i] = allocateSegment(c->segmentSize);
-            std::copy(other->segments[i], other->segments[i] + c->segmentSize, c->segments[i]);
+        try {
+            for (size_t i = 0; i < other->segmentCount; ++i) {
+                T* segPtr = nullptr;
+                c->segmentHandles[i] = allocateSegment(pool, c->segmentSize, segPtr);
+                c->segments[i] = segPtr;
+                ++c->segmentCount;
+                std::copy(other->segments[i], other->segments[i] + c->segmentSize, c->segments[i]);
+            }
+        } catch (...) {
+            freeControlBlock(c);
+            throw;
         }
         return c;
     }
 
     void detach() {
-        if (ctrl && ctrl->refCount > 1) {
+        if (ctrl && ctrl->refCount.load(std::memory_order_acquire) > 1) {
             ControlBlock* newCtrl = deepCopy(ctrl);
-            --ctrl->refCount;
+            if (--ctrl->refCount == 0) {
+                freeControlBlock(ctrl);
+            }
             ctrl = newCtrl;
         }
     }
 
     void addSegment() {
         detach();
+        BlockMemPool& pool = ctrl->pool ? *ctrl->pool : defaultPool();
         if (ctrl->segmentCount == ctrl->segmentCapacity) {
+            if (ctrl->segmentCapacity > std::numeric_limits<size_t>::max() / 2) {
+                throw std::bad_alloc();
+            }
             size_t newCapacity = ctrl->segmentCapacity * 2;
-            T** newSegments = allocateSegmentArray(newCapacity);
+            if (newCapacity > std::numeric_limits<size_t>::max() / sizeof(T*) ||
+                newCapacity > std::numeric_limits<size_t>::max() / sizeof(BlockMemPool::ByteBlock)) {
+                throw std::bad_alloc();
+            }
+            auto newSegmentsBlock = pool.allocate(sizeof(T*) * newCapacity);
+            auto newHandlesBlock = pool.allocate(sizeof(BlockMemPool::ByteBlock) * newCapacity);
+            auto** newSegments = reinterpret_cast<T**>(newSegmentsBlock.bytes());
+            auto* newHandles = reinterpret_cast<BlockMemPool::ByteBlock*>(newHandlesBlock.bytes());
+
             for (size_t i = 0; i < ctrl->segmentCount; ++i) {
                 newSegments[i] = ctrl->segments[i];
+                new (newHandles + i) BlockMemPool::ByteBlock(std::move(ctrl->segmentHandles[i]));
             }
-            delete[] ctrl->segments;
+            for (size_t i = ctrl->segmentCount; i < newCapacity; ++i) {
+                newSegments[i] = nullptr;
+                new (newHandles + i) BlockMemPool::ByteBlock();
+            }
+            for (size_t i = 0; i < ctrl->segmentCapacity; ++i) {
+                ctrl->segmentHandles[i].~Block();
+            }
+            ctrl->segmentsBlock = std::move(newSegmentsBlock);
+            ctrl->segmentHandlesBlock = std::move(newHandlesBlock);
             ctrl->segments = newSegments;
+            ctrl->segmentHandles = newHandles;
             ctrl->segmentCapacity = newCapacity;
         }
-        ctrl->segments[ctrl->segmentCount++] = allocateSegment(ctrl->segmentSize);
+        T* segPtr = nullptr;
+        auto segBlock = allocateSegment(pool, ctrl->segmentSize, segPtr);
+        const size_t idx = ctrl->segmentCount;
+        ctrl->segmentHandles[idx] = std::move(segBlock);
+        ctrl->segments[idx] = segPtr;
+        ++ctrl->segmentCount;
         ctrl->capacity = ctrl->segmentCount * ctrl->segmentSize; // 更新缓存容量 / update cached capacity
     }
 
 public:
-    static const size_t SEGMENT_SIZE;
-    static const size_t SEGMENT_SHIFT;
-    static const size_t SEGMENT_MASK;
+    inline static const size_t SEGMENT_SIZE = roundDownPowerOfTwo(getPageSize() / sizeof(T));
+    inline static const size_t SEGMENT_SHIFT = getSegmentShift(roundDownPowerOfTwo(getPageSize() / sizeof(T)));
+    inline static const size_t SEGMENT_MASK = getSegmentMask(roundDownPowerOfTwo(getPageSize() / sizeof(T)));
 
-    SegmentVector() {
-        ctrl = new ControlBlock();
-        ctrl->size = 0;
-        ctrl->segmentCount = 0;
-        ctrl->segmentCapacity = 4;
-        ctrl->segmentSize = SEGMENT_SIZE;
-        ctrl->capacity = 0;
-        ctrl->refCount = 1;
-        ctrl->segments = allocateSegmentArray(ctrl->segmentCapacity);
-    }
+    SegmentVector() : SegmentVector(BlockMemPool::global()) {}
+
+    explicit SegmentVector(BlockMemPool& pool)
+        : ctrl(createControlBlock(pool, 4, SEGMENT_SIZE)),
+          _defaultPool(&pool) {}
 
     ~SegmentVector() {
         if (ctrl && --ctrl->refCount == 0) {
@@ -143,24 +243,31 @@ public:
         }
     }
 
-    SegmentVector(const SegmentVector& other) {
-        ctrl = other.ctrl;
-        ++ctrl->refCount;
+    SegmentVector(const SegmentVector& other) noexcept
+        : ctrl(other.ctrl),
+          _defaultPool(other._defaultPool) {
+        if (ctrl) {
+            ++ctrl->refCount;
+        }
     }
 
-    SegmentVector& operator=(const SegmentVector& other) {
+    SegmentVector& operator=(const SegmentVector& other) noexcept {
         if (this != &other) {
-            if (--ctrl->refCount == 0) {
+            if (ctrl && --ctrl->refCount == 0) {
                 freeControlBlock(ctrl);
             }
             ctrl = other.ctrl;
-            ++ctrl->refCount;
+            _defaultPool = other._defaultPool;
+            if (ctrl) {
+                ++ctrl->refCount;
+            }
         }
         return *this;
     }
 
-    SegmentVector(SegmentVector&& other) noexcept {
-        ctrl = other.ctrl;
+    SegmentVector(SegmentVector&& other) noexcept
+        : ctrl(other.ctrl),
+          _defaultPool(other._defaultPool) {
         other.ctrl = nullptr;
     }
 
@@ -170,12 +277,17 @@ public:
                 freeControlBlock(ctrl);
             }
             ctrl = other.ctrl;
+            _defaultPool = other._defaultPool;
             other.ctrl = nullptr;
         }
         return *this;
     }
 
-    size_t size() const { return ctrl->size; }
+    BlockMemPool& memoryPool() const noexcept {
+        return (ctrl && ctrl->pool) ? *ctrl->pool : defaultPool();
+    }
+
+    size_t size() const noexcept { return ctrl ? ctrl->size : 0; }
 
     void push_back(const T& val) {
         detach();
@@ -191,28 +303,16 @@ public:
 
     T& operator[](size_t idx) {
         detach();
-        assert(idx < ctrl->size);
+        assert(ctrl && idx < ctrl->size);
         size_t segIndex = idx >> SEGMENT_SHIFT;
         size_t subIndex = idx & SEGMENT_MASK;
         return ctrl->segments[segIndex][subIndex];
     }
 
     const T& operator[](size_t idx) const {
-        assert(idx < ctrl->size);
+        assert(ctrl && idx < ctrl->size);
         size_t segIndex = idx >> SEGMENT_SHIFT;
         size_t subIndex = idx & SEGMENT_MASK;
         return ctrl->segments[segIndex][subIndex];
     }
 };
-
-template<typename T>
-std::stack<T*> SegmentVector<T>::_freeSegments;
-
-template<typename T>
-const size_t SegmentVector<T>::SEGMENT_SIZE = getPageSize() / sizeof(T);
-
-template<typename T>
-const size_t SegmentVector<T>::SEGMENT_SHIFT = getSegmentShift(SegmentVector<T>::SEGMENT_SIZE);
-
-template<typename T>
-const size_t SegmentVector<T>::SEGMENT_MASK = getSegmentMask(SegmentVector<T>::SEGMENT_SIZE);

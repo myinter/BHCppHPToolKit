@@ -23,7 +23,8 @@ class PooledLinkedHashList {
 public:
     using key_type = Key;
     using mapped_type = T;
-    using value_type = std::pair<Key, T>;
+    using value_type = std::pair<const Key, T>;
+    using mutable_value_type = std::pair<Key, T>;
     using size_type = std::size_t;
     using list_type = PooledList<value_type, true>;
     using node_type = typename list_type::LinkedListNode;
@@ -159,21 +160,23 @@ public:
         return true;
     }
 
-    bool pop_front(value_type& out) {
+    bool pop_front(mutable_value_type& out) {
         if (_list.empty()) {
             return false;
         }
-        out = _list.front();
+        out.first = _list.front().first;
+        out.second = _list.front().second;
         _index.erase(out.first);
         _list.pop_front();
         return true;
     }
 
-    bool pop_back(value_type& out) {
+    bool pop_back(mutable_value_type& out) {
         if (_list.empty()) {
             return false;
         }
-        out = _list.back();
+        out.first = _list.back().first;
+        out.second = _list.back().second;
         _index.erase(out.first);
         _list.pop_back();
         return true;

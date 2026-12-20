@@ -49,7 +49,6 @@ class PooledList {
     
 public:
     struct LinkedListNode : public PooledObject<LinkedListNode> {
-        BlockMemPool::ByteBlock backing;
         T value;
         LinkedListNode* prev = nullptr;
         LinkedListNode* next = nullptr;
@@ -60,7 +59,8 @@ public:
     };
 
     PooledList() = default;
-    explicit PooledList(BlockMemPool& pool) noexcept : blockPool_(&pool) {}
+    explicit PooledList(BlockMemPool& pool) noexcept
+        : useGlobalNodePool_(&pool == &BlockMemPool::global()) {}
     PooledList(const PooledList&) = delete;
     PooledList& operator=(const PooledList&) = delete;
     ~PooledList() { clear(); }
@@ -129,7 +129,7 @@ public:
 
     // -------- 插入另一个 PooledList (move) --------
     void insert_list(std::size_t pos, PooledList&& other) {
-        if (blockPool_ != other.blockPool_ || (OwnPool && !blockPool_)) {
+        if (useGlobalNodePool_ != other.useGlobalNodePool_ || OwnPool) {
             throw std::invalid_argument("Cannot transfer nodes between separate pools");
         }
         if (pos > _size) throw std::out_of_range("PooledList insert position out of range");
@@ -296,16 +296,14 @@ public:
 private:
     template<typename... Args>
     LinkedListNode* create_node(Args&&... args) {
-        if (blockPool_) {
-            return pooled_list_detail::create<LinkedListNode>(*blockPool_, std::forward<Args>(args)...);
-        }
         if constexpr (OwnPool) return pool_.allocate(std::forward<Args>(args)...);
-        else return LinkedListNode::create(std::forward<Args>(args)...);
+        else if (useGlobalNodePool_) return LinkedListNode::atomic_create(std::forward<Args>(args)...);
+        else return LinkedListNode::create_local(std::forward<Args>(args)...);
     }
 
     void recycle_node(LinkedListNode* node) {
-        if (node->backing.bytes()) pooled_list_detail::destroy(node);
-        else if constexpr (OwnPool) pool_.deallocate(node);
+        if constexpr (OwnPool) pool_.deallocate(node);
+        else if (useGlobalNodePool_) node->atomic_recycle();
         else node->recycle();
     }
 
@@ -314,7 +312,7 @@ private:
         if (node->next) node->next->prev = node->prev; else _tail = node->prev;
     }
 
-    BlockMemPool* blockPool_ = &BlockMemPool::global();
+    bool useGlobalNodePool_ = false;
     struct NoPool {};
     [[no_unique_address]] std::conditional_t<OwnPool, SegmentedObjectPool<LinkedListNode>, NoPool> pool_;
     LinkedListNode* _head = nullptr;
@@ -340,7 +338,6 @@ template <typename T>
 class PooledHashList {
 private:
     struct LinkedListNode : public PooledObject<LinkedListNode> {
-        BlockMemPool::ByteBlock backing;
         T value;
         LinkedListNode* prev = nullptr;
         LinkedListNode* next = nullptr;
@@ -353,19 +350,17 @@ private:
     LinkedListNode* _head = nullptr;
     LinkedListNode* _tail = nullptr;
 
-    BlockMemPool* blockPool_ = &BlockMemPool::global();
+    bool useGlobalNodePool_ = false;
     PooledHashMap<size_t, LinkedListNode *> _indexCache;
 
     template<typename... Args>
     LinkedListNode* create_node(Args&&... args) {
-        if (blockPool_) {
-            return pooled_list_detail::create<LinkedListNode>(*blockPool_, std::forward<Args>(args)...);
-        }
-        return LinkedListNode::create(std::forward<Args>(args)...);
+        if (useGlobalNodePool_) return LinkedListNode::atomic_create(std::forward<Args>(args)...);
+        return LinkedListNode::create_local(std::forward<Args>(args)...);
     }
 
-    static void recycle_node(LinkedListNode* node) {
-        if (node->backing.bytes()) pooled_list_detail::destroy(node);
+    void recycle_node(LinkedListNode* node) {
+        if (useGlobalNodePool_) node->atomic_recycle();
         else node->recycle();
     }
 
@@ -379,7 +374,9 @@ public:
     }
 
     PooledHashList(BlockMemPool& pool, size_t cacheMaxSize = 128)
-        : blockPool_(&pool), _indexCache(pool, cacheMaxSize), _cacheMaxSize(cacheMaxSize) {}
+        : useGlobalNodePool_(&pool == &BlockMemPool::global()),
+          _indexCache(pool, cacheMaxSize),
+          _cacheMaxSize(cacheMaxSize) {}
 
     PooledHashList(const PooledHashList&) = delete;
     PooledHashList& operator=(const PooledHashList&) = delete;
@@ -469,7 +466,7 @@ public:
 
     // -------- 插入另一个 PooledList (move) --------
     void insert_list(std::size_t pos, PooledHashList&& other) {
-        if (blockPool_ != other.blockPool_) {
+        if (useGlobalNodePool_ != other.useGlobalNodePool_) {
             throw std::invalid_argument("Cannot transfer nodes between separate pools");
         }
         if (pos > _size) throw std::out_of_range("PooledList insert position out of range");

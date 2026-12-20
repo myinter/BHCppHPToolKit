@@ -442,7 +442,16 @@ public:
     }
 
     void rehash(size_type count) {
-        const size_type minBuckets = std::max<size_type>(count, 8);
+        size_type minBuckets = std::max<size_type>(count, 8);
+        if (_size > 0) {
+            const double needed = static_cast<double>(_size) / static_cast<double>(_maxLoadFactor);
+            if (needed >= static_cast<double>(std::numeric_limits<size_type>::max())) {
+                throw std::bad_alloc();
+            }
+            const size_type floorNeeded = static_cast<size_type>(needed);
+            const size_type minForSize = floorNeeded + (needed > static_cast<double>(floorNeeded) ? 1 : 0);
+            minBuckets = std::max(minBuckets, minForSize);
+        }
         if (minBuckets > (std::numeric_limits<size_type>::max() >> 1) + 1) {
             throw std::bad_alloc();
         }
@@ -450,44 +459,110 @@ public:
         if (newBucketCount == 0 || newBucketCount > std::numeric_limits<size_type>::max() / sizeof(Entry)) {
             throw std::bad_alloc();
         }
-        BlockMemPool::ByteBlock newStorage = storagePool().allocate(sizeof(Entry) * newBucketCount, true);
-        Entry* newEntries = reinterpret_cast<Entry*>(newStorage.bytes());
 
-        Entry* oldEntries = _entries;
-        const size_type oldBucketCount = _bucketCount;
+        // 先在临时表中完成全部迁移，成功后再交换，确保异常时原表完好无损。
+        PooledHashMap tmp(storagePool());
+        tmp._maxLoadFactor = _maxLoadFactor;
+        tmp._hasher = _hasher;
+        tmp._equal = _equal;
+        tmp._storage = tmp.storagePool().allocate(sizeof(Entry) * newBucketCount, true);
+        tmp._entries = reinterpret_cast<Entry*>(tmp._storage.bytes());
+        tmp._bucketCount = newBucketCount;
+        tmp._size = 0;
+        tmp._erasedCount = 0;
 
-        // Keep old slots alive until all occupied entries have been moved.
-        auto oldStorage = std::move(_storage);
-        _storage = std::move(newStorage);
-        _entries = newEntries;
-        _bucketCount = newBucketCount;
-        _size = 0;
-        _erasedCount = 0;
+        if (_entries != nullptr && _size > 0) {
+            if constexpr (std::is_nothrow_move_constructible_v<value_type>) {
+                // 快速路径：pair<const Key, T> 可无异常移动构造。
+                for (size_type i = 0; i < _bucketCount; ++i) {
+                    if (_entries[i].state != Entry::Occupied) {
+                        continue;
+                    }
+                    tmp.insert_rehashed_value(std::move(*_entries[i].value_ptr()), _entries[i].hash);
+                }
+            } else if constexpr (std::is_copy_constructible_v<value_type>) {
+                // 强异常保证：完整拷贝到临时表，失败时原表完全不受影响。
+                for (size_type i = 0; i < _bucketCount; ++i) {
+                    if (_entries[i].state != Entry::Occupied) {
+                        continue;
+                    }
+                    tmp.insert_rehashed_value_copy(*_entries[i].value_ptr(), _entries[i].hash);
+                }
+            } else if constexpr (std::is_copy_constructible_v<key_type> &&
+                                 std::is_nothrow_move_constructible_v<key_type> &&
+                                 std::is_nothrow_move_constructible_v<mapped_type>) {
+                // 分阶段迁移（针对 unique_ptr 等仅移动且移动不抛异常的值）：
+                // 阶段一：仅拷贝可能抛异常的 Key 并预留目标槽位，不触碰原表中的 mapped_type；
+                // 阶段二：全部 Key 拷贝成功后，以 noexcept 移动构造完成提交。
+                if (_size > std::numeric_limits<size_type>::max() / sizeof(key_type) ||
+                    _size > std::numeric_limits<size_type>::max() / sizeof(size_type)) {
+                    throw std::bad_alloc();
+                }
+                BlockMemPool::ByteBlock keysBlock = storagePool().allocate(sizeof(key_type) * _size);
+                BlockMemPool::ByteBlock oldIdxBlock = storagePool().allocate(sizeof(size_type) * _size);
+                BlockMemPool::ByteBlock dstIdxBlock = storagePool().allocate(sizeof(size_type) * _size);
+                key_type* newKeys = reinterpret_cast<key_type*>(keysBlock.bytes());
+                size_type* oldIndices = reinterpret_cast<size_type*>(oldIdxBlock.bytes());
+                size_type* dstIndices = reinterpret_cast<size_type*>(dstIdxBlock.bytes());
 
-        if (oldEntries == nullptr) {
-            return;
-        }
-
-        size_type i = 0;
-        try {
-            for (; i < oldBucketCount; ++i) {
-                if (oldEntries[i].state != Entry::Occupied) {
-                    continue;
+                size_type copied = 0;
+                try {
+                    for (size_type i = 0; i < _bucketCount; ++i) {
+                        if (_entries[i].state != Entry::Occupied) {
+                            continue;
+                        }
+                        const size_type hashValue = _entries[i].hash;
+                        size_type dstIdx = hashValue & (newBucketCount - 1);
+                        while (tmp._entries[dstIdx].state != Entry::Empty) {
+                            dstIdx = (dstIdx + 1) & (newBucketCount - 1);
+                        }
+                        new (newKeys + copied) key_type(_entries[i].value_ptr()->first);
+                        tmp._entries[dstIdx].state = Entry::Occupied;
+                        oldIndices[copied] = i;
+                        dstIndices[copied] = dstIdx;
+                        ++copied;
+                    }
+                } catch (...) {
+                    for (size_type j = 0; j < copied; ++j) {
+                        newKeys[j].~key_type();
+                    }
+                    // tmp 中预留的槽位尚未构造 value_type，禁止析构器对其调用 ~value_type()。
+                    tmp._entries = nullptr;
+                    tmp._bucketCount = 0;
+                    tmp._size = 0;
+                    throw;
                 }
 
-                value_type* value = oldEntries[i].value_ptr();
-                insert_rehashed_value(std::move(*value), oldEntries[i].hash);
-                value->~value_type();
-                oldEntries[i].state = Entry::Empty;
-            }
-        } catch (...) {
-            for (; i < oldBucketCount; ++i) {
-                if (oldEntries[i].state == Entry::Occupied) {
-                    oldEntries[i].value_ptr()->~value_type();
+                // 阶段二：全部 Key 均已复制完成，Key 和 mapped_type 均为 nothrow move，此处不会抛异常。
+                for (size_type k = 0; k < copied; ++k) {
+                    Entry* src = _entries + oldIndices[k];
+                    Entry* dst = tmp._entries + dstIndices[k];
+                    new (dst->value_ptr()) value_type(std::move(newKeys[k]), std::move(src->value_ptr()->second));
+                    dst->hash = src->hash;
+                    dst->state = Entry::Occupied;
+                    ++tmp._size;
+                }
+                if constexpr (!std::is_trivially_destructible_v<key_type>) {
+                    for (size_type k = 0; k < copied; ++k) {
+                        newKeys[k].~key_type();
+                    }
+                }
+            } else {
+                // 基本异常保证回退：值仅支持移动且键或值的移动可能抛异常时，无法无损回滚。
+                for (size_type i = 0; i < _bucketCount; ++i) {
+                    if (_entries[i].state != Entry::Occupied) {
+                        continue;
+                    }
+                    tmp.insert_rehashed_value(std::move(*_entries[i].value_ptr()), _entries[i].hash);
                 }
             }
-            throw;
         }
+
+        std::swap(_storage, tmp._storage);
+        std::swap(_entries, tmp._entries);
+        std::swap(_bucketCount, tmp._bucketCount);
+        std::swap(_size, tmp._size);
+        std::swap(_erasedCount, tmp._erasedCount);
     }
 
 private:
@@ -535,6 +610,15 @@ private:
         size_type index = 0;
         Entry* slot = find_slot_for_insert(value.first, hashValue, index);
         construct_entry(slot, hashValue, std::move(value));
+        ++_size;
+    }
+
+    void insert_rehashed_value_copy(const value_type& value, size_type hashValue) {
+        size_type index = 0;
+        Entry* slot = find_slot_for_insert(value.first, hashValue, index);
+        new (slot->value_ptr()) value_type(value);
+        slot->hash = hashValue;
+        slot->state = Entry::Occupied;
         ++_size;
     }
 

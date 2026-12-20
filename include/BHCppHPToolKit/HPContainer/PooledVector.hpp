@@ -11,7 +11,9 @@
 #include "../Memory/BlockMemPool.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <initializer_list>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -34,32 +36,42 @@ public:
     explicit PooledVector(BlockMemPool& pool) noexcept : _pool(&pool) {}
 
     PooledVector(BlockMemPool& pool, size_type count) : _pool(&pool) {
+        CtorGuard guard{this};
         resize(count);
+        guard.release();
     }
 
     explicit PooledVector(size_type count) {
+        CtorGuard guard{this};
         resize(count);
+        guard.release();
     }
 
     PooledVector(size_type count, const T& value) {
+        CtorGuard guard{this};
         reserve(count);
         for (size_type i = 0; i < count; ++i) {
             emplace_back(value);
         }
+        guard.release();
     }
 
     PooledVector(std::initializer_list<T> init) {
+        CtorGuard guard{this};
         reserve(init.size());
         for (const auto& value : init) {
             emplace_back(value);
         }
+        guard.release();
     }
 
     PooledVector(const PooledVector& other) : _pool(other._pool) {
+        CtorGuard guard{this};
         reserve(other._size);
         for (const auto& value : other) {
             emplace_back(value);
         }
+        guard.release();
     }
 
     PooledVector(PooledVector&& other) noexcept
@@ -159,16 +171,22 @@ public:
         auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * newCapacity, sizeof(T)));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
 
-        size_type i = 0;
-        try {
-            for (; i < _size; ++i) {
-                new (newData + i) T(std::move_if_noexcept(_data[i]));
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            if (_size > 0) {
+                std::memcpy(newData, _data, _size * sizeof(T));
             }
-        } catch (...) {
-            for (size_type j = 0; j < i; ++j) {
-                newData[j].~T();
+        } else {
+            size_type i = 0;
+            try {
+                for (; i < _size; ++i) {
+                    new (newData + i) T(std::move_if_noexcept(_data[i]));
+                }
+            } catch (...) {
+                for (size_type j = 0; j < i; ++j) {
+                    newData[j].~T();
+                }
+                throw;
             }
-            throw;
         }
 
         destroy_elements(0, _size);
@@ -192,16 +210,22 @@ public:
         auto newStorage = storagePool().allocate(sizeof(T) * _size);
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
 
-        size_type i = 0;
-        try {
-            for (; i < _size; ++i) {
-                new (newData + i) T(std::move_if_noexcept(_data[i]));
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            if (_size > 0) {
+                std::memcpy(newData, _data, _size * sizeof(T));
             }
-        } catch (...) {
-            for (size_type j = 0; j < i; ++j) {
-                newData[j].~T();
+        } else {
+            size_type i = 0;
+            try {
+                for (; i < _size; ++i) {
+                    new (newData + i) T(std::move_if_noexcept(_data[i]));
+                }
+            } catch (...) {
+                for (size_type j = 0; j < i; ++j) {
+                    newData[j].~T();
+                }
+                throw;
             }
-            throw;
         }
 
         destroy_elements(0, _size);
@@ -217,8 +241,39 @@ public:
 
     template<typename... Args>
     reference emplace_back(Args&&... args) {
-        ensure_capacity_for_one_more();
-        new (_data + _size) T(std::forward<Args>(args)...);
+        if (_size < _capacity) {
+            new (_data + _size) T(std::forward<Args>(args)...);
+            ++_size;
+            return back();
+        }
+        const size_type nextCapacity = _capacity == 0
+            ? 1
+            : (_capacity > std::numeric_limits<size_type>::max() / 2
+                ? std::numeric_limits<size_type>::max()
+                : _capacity * 2);
+        if (nextCapacity > std::numeric_limits<size_type>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * nextCapacity, sizeof(T)));
+        T* newData = reinterpret_cast<T*>(newStorage.bytes());
+        // 先在旧缓冲仍有效时构造新元素，确保 push_back(v[0]) 等自引用参数在扩容期间不会失效。
+        new (newData + _size) T(std::forward<Args>(args)...);
+        size_type i = 0;
+        try {
+            for (; i < _size; ++i) {
+                new (newData + i) T(std::move_if_noexcept(_data[i]));
+            }
+        } catch (...) {
+            for (size_type j = 0; j < i; ++j) {
+                newData[j].~T();
+            }
+            newData[_size].~T();
+            throw;
+        }
+        destroy_elements(0, _size);
+        _storage = std::move(newStorage);
+        _data = newData;
+        _capacity = _storage.byte_capacity() / sizeof(T);
         ++_size;
         return back();
     }
@@ -237,19 +292,25 @@ public:
     template<typename... Args>
     iterator emplace(const_iterator pos, Args&&... args) {
         const size_type index = static_cast<size_type>(pos - cbegin());
-        ensure_capacity_for_one_more();
-
         if (index == _size) {
             emplace_back(std::forward<Args>(args)...);
             return begin() + index;
         }
 
+        // 先构造临时值，确保自引用参数在扩容或移动前安全，且构造失败时不破坏原数组。
+        T temp(std::forward<Args>(args)...);
+        ensure_capacity_for_one_more();
+
         new (_data + _size) T(std::move_if_noexcept(_data[_size - 1]));
-        for (size_type i = _size - 1; i > index; --i) {
-            _data[i] = std::move_if_noexcept(_data[i - 1]);
+        try {
+            for (size_type i = _size - 1; i > index; --i) {
+                _data[i] = std::move_if_noexcept(_data[i - 1]);
+            }
+            _data[index] = std::move(temp);
+        } catch (...) {
+            _data[_size].~T();
+            throw;
         }
-        _data[index].~T();
-        new (_data + index) T(std::forward<Args>(args)...);
         ++_size;
         return begin() + index;
     }
@@ -279,8 +340,15 @@ public:
         }
 
         reserve(count);
-        while (_size < count) {
-            emplace_back();
+        if constexpr (std::is_trivial_v<T>) {
+            if (count > _size) {
+                std::memset(_data + _size, 0, (count - _size) * sizeof(T));
+                _size = count;
+            }
+        } else {
+            while (_size < count) {
+                emplace_back();
+            }
         }
     }
 
@@ -291,6 +359,21 @@ public:
             return;
         }
 
+        // 若需要扩容且传入引用指向当前容器内部元素，先复制保存以避免 reserve() 后悬垂。
+        if (count > _capacity && _size > 0) {
+            const value_type* valPtr = std::addressof(value);
+            const bool aliases = !std::less<const value_type*>{}(valPtr, _data) &&
+                                 std::less<const value_type*>{}(valPtr, _data + _size);
+            if (aliases) {
+                value_type copy(value);
+                reserve(count);
+                while (_size < count) {
+                    emplace_back(copy);
+                }
+                return;
+            }
+        }
+
         reserve(count);
         while (_size < count) {
             emplace_back(value);
@@ -298,6 +381,16 @@ public:
     }
 
 private:
+    struct CtorGuard {
+        PooledVector* self;
+        void release() noexcept { self = nullptr; }
+        ~CtorGuard() noexcept {
+            if (self) {
+                self->clear();
+            }
+        }
+    };
+
     BlockMemPool& storagePool() const {
         if (_pool) return *_pool;
         return BlockMemPool::global();
