@@ -129,6 +129,29 @@ public:
         return *this;
     }
 
+    // Append two non-overlapping views with a single capacity check and NUL write.
+    PooledString& appendPair(std::string_view first, std::string_view second) {
+        if (first.empty()) return append(second);
+        if (second.empty()) return append(first);
+        if (first.size() > maxSize() - size_ || second.size() > maxSize() - size_ - first.size()) {
+            throw std::length_error("PooledString size overflow");
+        }
+        const auto newSize = size_ + first.size() + second.size();
+        if (newSize > capacity()) {
+            auto storage = allocate(newSize);
+            if (size_ > 0) std::memcpy(storage.data(), c_str(), size_);
+            std::memcpy(storage.data() + size_, first.data(), first.size());
+            std::memcpy(storage.data() + size_ + first.size(), second.data(), second.size());
+            block_ = std::move(storage);
+        } else {
+            std::memcpy(block_.data() + size_, first.data(), first.size());
+            std::memcpy(block_.data() + size_ + first.size(), second.data(), second.size());
+        }
+        size_ = newSize;
+        block_[size_] = 0;
+        return *this;
+    }
+
     PooledString& operator+=(std::string_view text) { return append(text); }
     void push_back(char value) { append(std::string_view(&value, 1)); }
 

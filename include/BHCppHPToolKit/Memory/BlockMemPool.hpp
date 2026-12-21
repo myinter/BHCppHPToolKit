@@ -16,6 +16,7 @@
 
 #include "../Foundations/MathBits.hpp"
 #include "HugePageArena.hpp"
+#include "PoolReclaim.hpp"
 #include "../MultiPlatforms/PlatformMemory.hpp"
 #include "../MultiThreadAndMutex/BHLocks.hpp"
 #include <atomic>
@@ -231,8 +232,10 @@ public:
 
     // As with other allocators, all blocks and operations must finish before destruction.
     ~BlockMemPool() {
-        for (auto& bucket : _buckets) {
-            if (bucket) destroyBucket(bucket.get());
+        for (auto& shardArray : _buckets) {
+            for (auto& bucket : shardArray) {
+                if (bucket) destroyBucket(bucket.get());
+            }
         }
     }
 
@@ -248,18 +251,24 @@ public:
 
         const auto index = sizeClass(std::max(requestedBytes, _minBlockSize));
         if (!synchronized_) return allocateLocal(index, requestedBytes, zeroInitialize);
-        if (auto* bucket = _bucketPtrs[index].load(std::memory_order_acquire)) {
+        const std::size_t shard = tlsShard() & (kShards - 1);
+        if (auto* bucket = _bucketPtrs[index][shard].load(std::memory_order_acquire)) {
             return allocateFromBucket(*bucket, requestedBytes, zeroInitialize);
         }
         const auto bucketSize = std::size_t{1} << index;
         Bucket* bucketPtr = nullptr;
         {
             CatalogGuard write(_bucketMapLock, true, synchronized_);
-            auto& bucket = _buckets[index];
+            auto& bucket = _buckets[index][shard];
             if (!bucket) {
-                bucket = std::make_unique<Bucket>(bucketSize);
-                _bucketOrder[_bucketCount++] = bucketSize;
-                _bucketPtrs[index].store(bucket.get(), std::memory_order_release);
+                bool seen = false;
+                for (const auto& existing : _buckets[index]) {
+                    if (existing) { seen = true; break; }
+                }
+                bucket = std::make_unique<Bucket>(
+                    bucketSize, policy_.maxIdleSegments, policy_.autoReclaimOnRelease);
+                if (!seen) _bucketOrder[_bucketCount++] = bucketSize;
+                _bucketPtrs[index][shard].store(bucket.get(), std::memory_order_release);
             }
             bucketPtr = bucket.get();
         }
@@ -295,10 +304,13 @@ public:
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto& bucket = _buckets[std::countr_zero(_bucketOrder[i])];
-            if (!bucket) continue;
-            CatalogGuard bucketRead(bucket->lock, false, synchronized_);
-            if (bucket->segmentCount > 0) ++count;
+            bool active = false;
+            for (const auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+                if (!bucket) continue;
+                CatalogGuard bucketRead(bucket->lock, false, synchronized_);
+                if (bucket->segmentCount > 0) { active = true; break; }
+            }
+            if (active) ++count;
         }
         return count;
     }
@@ -309,10 +321,13 @@ public:
         sizes.reserve(_bucketCount);
         for (std::size_t i = 0; i < _bucketCount; ++i) {
             const auto size = _bucketOrder[i];
-            const auto& bucket = _buckets[std::countr_zero(size)];
-            if (!bucket) continue;
-            CatalogGuard bucketRead(bucket->lock, false, synchronized_);
-            if (bucket->segmentCount > 0) sizes.push_back(size);
+            bool active = false;
+            for (const auto& bucket : _buckets[std::countr_zero(size)]) {
+                if (!bucket) continue;
+                CatalogGuard bucketRead(bucket->lock, false, synchronized_);
+                if (bucket->segmentCount > 0) { active = true; break; }
+            }
+            if (active) sizes.push_back(size);
         }
         return sizes;
     }
@@ -320,49 +335,207 @@ public:
     std::size_t totalSegmentCount() const noexcept {
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
-        for (const auto& bucket : _buckets) {
-            if (!bucket) continue;
-            CatalogGuard bucketRead(bucket->lock, false, synchronized_);
-            count += bucket->segmentCount;
+        for (const auto& shardArray : _buckets) {
+            for (const auto& bucket : shardArray) {
+                if (!bucket) continue;
+                CatalogGuard bucketRead(bucket->lock, false, synchronized_);
+                count += bucket->segmentCount;
+            }
         }
         return count;
     }
 
-    // Reclaim idle segments only. Existing block handles remain valid.
-    void clear() noexcept {
+    void setReclaimPolicy(const PoolReclaimPolicy& policy) noexcept {
         CatalogGuard write(_bucketMapLock, true, synchronized_);
-        std::size_t retained = 0;
+        policy_ = policy;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto size = _bucketOrder[i];
-            auto& bucket = _buckets[std::countr_zero(size)];
-            if (!bucket) continue;
-            CatalogGuard bucketWrite(bucket->lock, true, synchronized_);
-            auto** link = &bucket->head;
-            while (auto* segment = *link) {
-                bool idle;
-                {
-                    SlotGuard guard(*segment);
-                    idle = segment->usedCount.load(std::memory_order_relaxed) == 0;
-                }
-                if (idle) {
-                    if (!synchronized_) unlinkAvailable(*segment);
-                    if (bucket->hint.load(std::memory_order_relaxed) == segment) {
-                        bucket->hint.store(nullptr, std::memory_order_relaxed);
-                    }
-                    *link = segment->next;
-                    --bucket->segmentCount;
-                    delete segment;
-                } else {
-                    link = &segment->next;
-                }
-            }
-            if (synchronized_ || bucket->head) {
-                _bucketOrder[retained++] = size;
-            } else {
-                bucket.reset();
+            for (auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+                if (!bucket) continue;
+                CatalogGuard bucketWrite(bucket->lock, true, synchronized_);
+                bucket->maxIdleSegments.store(policy.maxIdleSegments, std::memory_order_relaxed);
+                bucket->autoReclaimOnRelease.store(policy.autoReclaimOnRelease, std::memory_order_relaxed);
             }
         }
-        _bucketCount = retained;
+    }
+
+    PoolReclaimPolicy reclaimPolicy() const noexcept {
+        CatalogGuard read(_bucketMapLock, false, synchronized_);
+        return policy_;
+    }
+
+    PoolStats stats() const noexcept {
+        PoolStats out;
+        CatalogGuard read(_bucketMapLock, false, synchronized_);
+        for (std::size_t i = 0; i < _bucketCount; ++i) {
+            for (const auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+                if (!bucket) continue;
+                CatalogGuard bucketRead(bucket->lock, false, synchronized_);
+                out.totalSegments += bucket->segmentCount;
+                out.reclaimedSegments += bucket->reclaimedSegments;
+                out.reclaimedBytes += bucket->reclaimedBytes;
+                for (auto* seg = bucket->head; seg; seg = seg->next) {
+                    const std::uint32_t used = seg->usedCount.load(std::memory_order_relaxed);
+                    out.liveObjects += used;
+                    if (used == 0) ++out.emptySegments;
+                    out.reservedBytes += seg->storageSize;
+                }
+            }
+        }
+        return out;
+    }
+
+    PoolReclaimResult reclaim(std::uint64_t nowMs = poolNowMs()) noexcept {
+        return reclaim(nowMs, reclaimPolicy());
+    }
+
+    PoolReclaimResult reclaim(std::uint64_t nowMs, const PoolReclaimPolicy& policy) noexcept {
+        PoolReclaimResult result;
+        Segment* toDeleteHead = nullptr;
+        {
+            CatalogGuard read(_bucketMapLock, false, synchronized_);
+            for (std::size_t i = 0; i < _bucketCount; ++i) {
+                if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
+                    break;
+                }
+                for (auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+                    if (!bucket) continue;
+                    if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
+                        break;
+                    }
+                    CatalogGuard bucketWrite(bucket->lock, true, synchronized_);
+                    if (!synchronized_) {
+                        Segment* seg = bucket->emptyHead;
+                        while (seg && bucket->emptyCount > policy.keepIdleSegments) {
+                            if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
+                                break;
+                            }
+                            Segment* next = seg->emptyNext;
+                            if (seg->usedCount.load(std::memory_order_relaxed) != 0) {
+                                unlinkEmpty(*bucket, *seg);
+                                seg = next;
+                                continue;
+                            }
+                            if (policy.idleCooldownMs > 0 &&
+                                (nowMs < seg->becameEmptyMs || nowMs - seg->becameEmptyMs < policy.idleCooldownMs)) {
+                                break;
+                            }
+                            unlinkEmpty(*bucket, *seg);
+                            unlinkAvailable(*seg);
+                            unlinkFromBucketHead(*bucket, *seg);
+                            --bucket->segmentCount;
+                            ++bucket->reclaimedSegments;
+                            bucket->reclaimedBytes += seg->storageSize;
+                            ++result.segments;
+                            result.bytes += seg->storageSize;
+                            seg->next = toDeleteHead;
+                            toDeleteHead = seg;
+                            seg = next;
+                        }
+                    } else {
+                        std::uint32_t emptySeen = 0;
+                        auto** link = &bucket->head;
+                        while (auto* seg = *link) {
+                            if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
+                                break;
+                            }
+                            if (seg->usedCount.load(std::memory_order_acquire) != 0) {
+                                link = &seg->next;
+                                continue;
+                            }
+                            std::uint64_t emptiedAt = seg->becameEmptyMs.load(std::memory_order_acquire);
+                            if (emptiedAt == 0) {
+                                emptiedAt = nowMs;
+                                seg->becameEmptyMs.store(emptiedAt, std::memory_order_relaxed);
+                            }
+                            ++emptySeen;
+                            if (emptySeen <= policy.keepIdleSegments) {
+                                link = &seg->next;
+                                continue;
+                            }
+                            if (policy.idleCooldownMs > 0 &&
+                                (nowMs < emptiedAt || nowMs - emptiedAt < policy.idleCooldownMs)) {
+                                link = &seg->next;
+                                continue;
+                            }
+                            *link = seg->next;
+                            if (bucket->hint.load(std::memory_order_relaxed) == seg) {
+                                bucket->hint.store(nullptr, std::memory_order_relaxed);
+                            }
+                            --bucket->segmentCount;
+                            ++bucket->reclaimedSegments;
+                            bucket->reclaimedBytes += seg->storageSize;
+                            ++result.segments;
+                            result.bytes += seg->storageSize;
+                            --emptySeen;
+                            seg->next = toDeleteHead;
+                            toDeleteHead = seg;
+                        }
+                        if (policy.maxReclaimPerCall == 0 || result.segments < policy.maxReclaimPerCall) {
+                            bucket->emptyApprox.store(emptySeen, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        while (toDeleteHead) {
+            Segment* next = toDeleteHead->next;
+            delete toDeleteHead;
+            toDeleteHead = next;
+        }
+        return result;
+    }
+
+    // Reclaim idle segments only. Existing block handles remain valid.
+    void clear() noexcept {
+        Segment* toDeleteHead = nullptr;
+        {
+            CatalogGuard write(_bucketMapLock, true, synchronized_);
+            std::size_t retained = 0;
+            for (std::size_t i = 0; i < _bucketCount; ++i) {
+                const auto size = _bucketOrder[i];
+                bool anyLive = false;
+                for (auto& bucket : _buckets[std::countr_zero(size)]) {
+                    if (!bucket) continue;
+                    CatalogGuard bucketWrite(bucket->lock, true, synchronized_);
+                    auto** link = &bucket->head;
+                    while (auto* segment = *link) {
+                        const bool idle = segment->usedCount.load(std::memory_order_acquire) == 0;
+                        if (idle) {
+                            if (segment->inEmptyList) unlinkEmpty(*bucket, *segment);
+                            if (!synchronized_) unlinkAvailable(*segment);
+                            if (bucket->hint.load(std::memory_order_relaxed) == segment) {
+                                bucket->hint.store(nullptr, std::memory_order_relaxed);
+                            }
+                            *link = segment->next;
+                            --bucket->segmentCount;
+                            ++bucket->reclaimedSegments;
+                            bucket->reclaimedBytes += segment->storageSize;
+                            segment->next = toDeleteHead;
+                            toDeleteHead = segment;
+                        } else {
+                            link = &segment->next;
+                        }
+                    }
+                    if (synchronized_ || bucket->head) {
+                        anyLive = true;
+                    } else {
+                        bucket.reset();
+                    }
+                    if (bucket) {
+                        bucket->emptyApprox.store(0, std::memory_order_relaxed);
+                    }
+                }
+                if (anyLive) {
+                    _bucketOrder[retained++] = size;
+                }
+            }
+            _bucketCount = retained;
+        }
+        while (toDeleteHead) {
+            Segment* next = toDeleteHead->next;
+            delete toDeleteHead;
+            toDeleteHead = next;
+        }
     }
 
 private:
@@ -388,7 +561,7 @@ private:
         bool enabled_;
     };
 
-    static constexpr auto noSlot = std::numeric_limits<std::size_t>::max();
+    static constexpr std::uint32_t noSlot = std::numeric_limits<std::uint32_t>::max();
 
     struct Segment {
         Segment(std::size_t slotSize,
@@ -400,11 +573,17 @@ private:
               data(arena ? extent.data() : heapData.get()),
               refCounts(synchronized ? new std::atomic<uint32_t>[slotCount] : nullptr),
               localRefs(synchronized ? nullptr : new uint32_t[slotCount]),
-              bitmap(synchronized ? new uint64_t[(slotCount + 63) / 64]() : nullptr),
-              blockSize(slotSize),
-              capacity(slotCount),
-              bitmapWordCount((slotCount + 63) / 64),
-              storageSize(storageBytes), synchronized(synchronized) {
+              bitmap(synchronized ? new std::atomic<uint64_t>[(slotCount + 63) / 64] : nullptr),
+              storageSize(storageBytes),
+              blockSize(static_cast<std::uint32_t>(slotSize)),
+              capacity(static_cast<std::uint32_t>(slotCount)),
+              bitmapWordCount(static_cast<std::uint32_t>((slotCount + 63) / 64)),
+              synchronized(synchronized) {
+            if (bitmap) {
+                for (std::uint32_t i = 0; i < bitmapWordCount; ++i) {
+                    bitmap[i].store(0, std::memory_order_relaxed);
+                }
+            }
         }
 
         block_pool_detail::HugePageExtent extent;
@@ -412,46 +591,47 @@ private:
         uint8_t* const data;
         std::unique_ptr<std::atomic<uint32_t>[]> refCounts;
         std::unique_ptr<uint32_t[]> localRefs;
-        std::unique_ptr<uint64_t[]> bitmap;
-        SmartLock lock;
-        std::size_t blockSize = 0;
-        std::size_t capacity = 0;
-        std::size_t bitmapWordCount = 0;
+        std::unique_ptr<std::atomic<uint64_t>[]> bitmap;
         std::size_t storageSize = 0;
-        std::atomic<std::size_t> usedCount{0};
+        std::atomic<std::uint64_t> becameEmptyMs{0};
         Segment* next = nullptr;
         Bucket* bucket = nullptr;
         Segment* availableNext = nullptr;
         Segment** availableLink = nullptr;
-        std::size_t nextUnused = 0;
-        std::size_t freeSlot = noSlot;
+        Segment* emptyPrev = nullptr;
+        Segment* emptyNext = nullptr;
+        std::uint32_t blockSize = 0;
+        std::uint32_t capacity = 0;
+        std::uint32_t bitmapWordCount = 0;
+        std::atomic<std::uint32_t> usedCount{0};
+        std::uint32_t nextUnused = 0;
+        std::uint32_t freeSlot = noSlot;
+        bool inEmptyList = false;
         const bool synchronized;
     };
 
-    class SlotGuard {
-    public:
-        explicit SlotGuard(Segment& segment) : segment_(segment) {
-            if (segment_.synchronized) segment_.lock.lock();
-        }
-        ~SlotGuard() {
-            if (segment_.synchronized) segment_.lock.unlock();
-        }
-        SlotGuard(const SlotGuard&) = delete;
-        SlotGuard& operator=(const SlotGuard&) = delete;
-
-    private:
-        Segment& segment_;
-    };
-
-    struct Bucket {
-        explicit Bucket(std::size_t size) : blockSize(size) {}
+    struct alignas(64) Bucket {
+        explicit Bucket(std::size_t size,
+                        std::uint32_t maxIdle = 32,
+                        bool autoReclaim = true)
+            : blockSize(size),
+              maxIdleSegments(maxIdle),
+              autoReclaimOnRelease(autoReclaim) {}
 
         RWSmartLock lock;
         Segment* head = nullptr;
         Segment* available = nullptr;
+        Segment* emptyHead = nullptr;
+        Segment* emptyTail = nullptr;
         std::atomic<Segment*> hint{nullptr};
-        std::size_t segmentCount = 0;
+        std::atomic<std::uint32_t> emptyApprox{0};
+        std::uint64_t reclaimedBytes = 0;
         std::size_t blockSize = 0;
+        std::uint32_t segmentCount = 0;
+        std::uint32_t emptyCount = 0;
+        std::uint32_t reclaimedSegments = 0;
+        std::atomic<std::uint32_t> maxIdleSegments{32};
+        std::atomic<bool> autoReclaimOnRelease{true};
     };
 
     // ceil(log2(bytes)): exact powers stay in their own bucket.
@@ -477,6 +657,7 @@ private:
     }
 
     static void unlinkAvailable(Segment& segment) noexcept {
+        if (!segment.availableLink) return;
         *segment.availableLink = segment.availableNext;
         if (segment.availableNext) {
             segment.availableNext->availableLink = segment.availableLink;
@@ -485,11 +666,47 @@ private:
         segment.availableNext = nullptr;
     }
 
+    static void linkEmpty(Bucket& bucket, Segment& segment, std::uint64_t nowMs) noexcept {
+        if (segment.inEmptyList) return;
+        segment.becameEmptyMs.store(nowMs, std::memory_order_relaxed);
+        segment.emptyPrev = bucket.emptyTail;
+        segment.emptyNext = nullptr;
+        if (bucket.emptyTail) bucket.emptyTail->emptyNext = &segment;
+        else bucket.emptyHead = &segment;
+        bucket.emptyTail = &segment;
+        segment.inEmptyList = true;
+        ++bucket.emptyCount;
+    }
+
+    static void unlinkEmpty(Bucket& bucket, Segment& segment) noexcept {
+        if (!segment.inEmptyList) return;
+        if (segment.emptyPrev) segment.emptyPrev->emptyNext = segment.emptyNext;
+        else bucket.emptyHead = segment.emptyNext;
+        if (segment.emptyNext) segment.emptyNext->emptyPrev = segment.emptyPrev;
+        else bucket.emptyTail = segment.emptyPrev;
+        segment.emptyPrev = nullptr;
+        segment.emptyNext = nullptr;
+        segment.inEmptyList = false;
+        if (bucket.emptyCount > 0) --bucket.emptyCount;
+    }
+
+    static void unlinkFromBucketHead(Bucket& bucket, Segment& target) noexcept {
+        auto** link = &bucket.head;
+        while (auto* cur = *link) {
+            if (cur == &target) {
+                *link = cur->next;
+                return;
+            }
+            link = &cur->next;
+        }
+    }
+
     ByteBlock allocateLocal(unsigned index, std::size_t bytes, bool zeroInitialize) {
-        auto& bucket = _buckets[index];
+        auto& bucket = _buckets[index][0];
         if (!bucket) {
             const auto size = std::size_t{1} << index;
-            bucket = std::make_unique<Bucket>(size);
+            bucket = std::make_unique<Bucket>(
+                size, policy_.maxIdleSegments, policy_.autoReclaimOnRelease);
             _bucketOrder[_bucketCount++] = size;
         }
         if (!bucket->available) {
@@ -502,10 +719,11 @@ private:
         }
 
         auto& segment = *bucket->available;
-        std::size_t slot;
+        if (segment.inEmptyList) unlinkEmpty(*bucket, segment);
+        std::uint32_t slot;
         if (segment.freeSlot != noSlot) {
             slot = segment.freeSlot;
-            std::memcpy(&segment.freeSlot, segment.data + slot * segment.blockSize,
+            std::memcpy(&segment.freeSlot, segment.data + static_cast<std::size_t>(slot) * segment.blockSize,
                         sizeof(segment.freeSlot));
         } else {
             slot = segment.nextUnused++;
@@ -514,18 +732,35 @@ private:
         segment.usedCount.store(used, std::memory_order_relaxed);
         if (used == segment.capacity) unlinkAvailable(segment);
         segment.localRefs[slot] = 1;
-        auto* data = segment.data + slot * segment.blockSize;
+        auto* data = segment.data + static_cast<std::size_t>(slot) * segment.blockSize;
         if (zeroInitialize) std::memset(data, 0, bytes);
         return ByteBlock(&segment, slot, data, bytes, segment.blockSize, false);
     }
 
     static void releaseLocal(Segment& segment, std::size_t slot) noexcept {
         const auto prev = segment.usedCount.load(std::memory_order_relaxed);
-        segment.usedCount.store(prev - 1, std::memory_order_relaxed);
-        if (prev == segment.capacity) linkAvailable(*segment.bucket, segment);
+        const auto next = prev - 1;
+        segment.usedCount.store(next, std::memory_order_relaxed);
+        auto& bucket = *segment.bucket;
+        if (prev == segment.capacity) linkAvailable(bucket, segment);
         std::memcpy(segment.data + slot * segment.blockSize, &segment.freeSlot,
                     sizeof(segment.freeSlot));
-        segment.freeSlot = slot;
+        segment.freeSlot = static_cast<std::uint32_t>(slot);
+        if (next == 0) {
+            linkEmpty(bucket, segment, poolNowMs());
+            if (bucket.autoReclaimOnRelease && bucket.emptyCount > bucket.maxIdleSegments) {
+                Segment* victim = bucket.emptyHead;
+                if (victim && victim->usedCount.load(std::memory_order_relaxed) == 0) {
+                    unlinkEmpty(bucket, *victim);
+                    unlinkAvailable(*victim);
+                    unlinkFromBucketHead(bucket, *victim);
+                    --bucket.segmentCount;
+                    ++bucket.reclaimedSegments;
+                    bucket.reclaimedBytes += victim->storageSize;
+                    delete victim;
+                }
+            }
+        }
     }
 
     Segment* createSegment(std::size_t blockSize) const {
@@ -573,13 +808,21 @@ private:
         return ByteBlock(segment, slot, data, bytes, segment->blockSize, false);
     }
 
+    static std::size_t tlsShard() noexcept {
+        static std::atomic<std::size_t> next{0};
+        thread_local const std::size_t id = next.fetch_add(1, std::memory_order_relaxed);
+        return id;
+    }
+
     static Segment* findSlot(Bucket& bucket, std::size_t& slot) noexcept {
         if (auto* hinted = bucket.hint.load(std::memory_order_relaxed)) {
             if (tryAcquireSlot(*hinted, slot)) return hinted;
         }
         for (auto* segment = bucket.head; segment; segment = segment->next) {
             if (tryAcquireSlot(*segment, slot)) {
-                bucket.hint.store(segment, std::memory_order_relaxed);
+                if (bucket.hint.load(std::memory_order_relaxed) != segment) {
+                    bucket.hint.store(segment, std::memory_order_relaxed);
+                }
                 return segment;
             }
         }
@@ -590,51 +833,107 @@ private:
         if (segment.usedCount.load(std::memory_order_relaxed) >= segment.capacity) {
             return false;
         }
-        SlotGuard guard(segment);
-
-        const auto used = segment.usedCount.load(std::memory_order_relaxed);
-        if (used >= segment.capacity) {
-            return false;
-        }
-
-        for (std::size_t wordIndex = 0; wordIndex < segment.bitmapWordCount; ++wordIndex) {
-            const uint64_t word = segment.bitmap[wordIndex];
-            if (word == UINT64_MAX) {
-                continue;
+        const std::uint32_t words = segment.bitmapWordCount;
+        const std::uint32_t start = static_cast<std::uint32_t>(tlsShard() % words);
+        for (std::uint32_t offset = 0; offset < words; ++offset) {
+            const std::uint32_t wordIndex = (start + offset) < words
+                ? (start + offset)
+                : (start + offset - words);
+            uint64_t word = segment.bitmap[wordIndex].load(std::memory_order_relaxed);
+            while (word != UINT64_MAX) {
+                const std::size_t bitIndex = foudations::find_first_zero_bit(word);
+                const std::size_t candidateIndex = static_cast<std::size_t>(wordIndex) * 64 + bitIndex;
+                if (candidateIndex >= segment.capacity) {
+                    break;
+                }
+                const uint64_t desired = word | (uint64_t(1) << bitIndex);
+                if (segment.bitmap[wordIndex].compare_exchange_weak(
+                        word, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    segment.refCounts[candidateIndex].store(1, std::memory_order_release);
+                    if (segment.usedCount.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                        segment.becameEmptyMs.store(0, std::memory_order_relaxed);
+                        if (segment.bucket) {
+                            auto prev = segment.bucket->emptyApprox.load(std::memory_order_relaxed);
+                            while (prev > 0 && !segment.bucket->emptyApprox.compare_exchange_weak(
+                                                   prev, prev - 1, std::memory_order_relaxed)) {}
+                        }
+                    }
+                    slotIndex = candidateIndex;
+                    return true;
+                }
             }
-
-            const std::size_t bitIndex = foudations::find_first_zero_bit(word);
-            const std::size_t candidateIndex = wordIndex * 64 + bitIndex;
-            if (candidateIndex >= segment.capacity) {
-                continue;
-            }
-
-            segment.bitmap[wordIndex] |= (uint64_t(1) << bitIndex);
-            segment.refCounts[candidateIndex].store(1, std::memory_order_release);
-            segment.usedCount.store(used + 1, std::memory_order_relaxed);
-            slotIndex = candidateIndex;
-            return true;
         }
-
         return false;
     }
 
     static void releaseSlot(Segment& segment, std::size_t slotIndex) noexcept {
-        SlotGuard guard(segment);
-
         const std::size_t wordIndex = slotIndex / 64;
         const std::size_t bitIndex = slotIndex % 64;
         const uint64_t mask = uint64_t(1) << bitIndex;
-
-        segment.refCounts[slotIndex].store(0, std::memory_order_release);
-        segment.bitmap[wordIndex] &= ~mask;
-
-        const auto used = segment.usedCount.load(std::memory_order_relaxed);
-        if (used > 0) {
-            segment.usedCount.store(used - 1, std::memory_order_relaxed);
+        Bucket* bucketPtr = segment.bucket;
+        if (bucketPtr) {
+            const bool wasFull =
+                segment.usedCount.load(std::memory_order_relaxed) >= segment.capacity;
+            if (wasFull || bucketPtr->hint.load(std::memory_order_relaxed) == nullptr) {
+                bucketPtr->hint.store(&segment, std::memory_order_relaxed);
+            }
         }
-        if (segment.bucket) {
-            segment.bucket->hint.store(&segment, std::memory_order_relaxed);
+        segment.refCounts[slotIndex].store(0, std::memory_order_release);
+        segment.bitmap[wordIndex].fetch_and(~mask, std::memory_order_release);
+        const std::uint32_t prev = segment.usedCount.fetch_sub(1, std::memory_order_acq_rel);
+        const bool becameEmpty = (prev == 1);
+        // Never dereference `segment` after fetch_sub drops usedCount!
+        // Walk `bucket->head` under `bucket->lock` (write) so every inspected Segment* is guaranteed alive.
+        if (becameEmpty && bucketPtr) {
+            const std::uint32_t approxEmpty =
+                bucketPtr->emptyApprox.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::uint32_t maxIdle =
+                bucketPtr->maxIdleSegments.load(std::memory_order_relaxed);
+            if (bucketPtr->autoReclaimOnRelease.load(std::memory_order_relaxed) &&
+                approxEmpty > maxIdle) {
+                Segment* victim = nullptr;
+                {
+                    auto& bucket = *bucketPtr;
+                    CatalogGuard bucketWrite(bucket.lock, true, true);
+                    const std::uint32_t lockedMaxIdle =
+                        bucket.maxIdleSegments.load(std::memory_order_relaxed);
+                    if (bucket.autoReclaimOnRelease.load(std::memory_order_relaxed) &&
+                        bucket.segmentCount > lockedMaxIdle) {
+                        const std::uint64_t nowMs = poolNowMs();
+                        std::uint32_t emptyFound = 0;
+                        Segment* oldest = nullptr;
+                        Segment** oldestLink = nullptr;
+                        for (auto** link = &bucket.head; *link; link = &(*link)->next) {
+                            Segment* cur = *link;
+                            if (cur->usedCount.load(std::memory_order_acquire) == 0) {
+                                std::uint64_t curTs = cur->becameEmptyMs.load(std::memory_order_relaxed);
+                                if (curTs == 0) {
+                                    curTs = nowMs;
+                                    cur->becameEmptyMs.store(curTs, std::memory_order_relaxed);
+                                }
+                                ++emptyFound;
+                                if (!oldest || curTs < oldest->becameEmptyMs.load(std::memory_order_relaxed)) {
+                                    oldest = cur;
+                                    oldestLink = link;
+                                }
+                            }
+                        }
+                        if (emptyFound > lockedMaxIdle && oldest && oldestLink) {
+                            *oldestLink = oldest->next;
+                            if (bucket.hint.load(std::memory_order_relaxed) == oldest) {
+                                bucket.hint.store(nullptr, std::memory_order_relaxed);
+                            }
+                            --bucket.segmentCount;
+                            ++bucket.reclaimedSegments;
+                            bucket.reclaimedBytes += oldest->storageSize;
+                            --emptyFound;
+                            victim = oldest;
+                        }
+                        bucket.emptyApprox.store(emptyFound, std::memory_order_relaxed);
+                    }
+                }
+                delete victim;
+            }
         }
     }
 
@@ -661,10 +960,12 @@ private:
     inline static std::atomic<block_pool_detail::HugePageArena*> hugeArena_{nullptr};
 
     mutable RWSmartLock _bucketMapLock;
+    PoolReclaimPolicy policy_;
+    static constexpr std::size_t kShards = 8;
     // Power-of-two bins bootstrap the allocator without allocating through itself.
     static constexpr auto bucketSlots = std::numeric_limits<std::size_t>::digits;
-    std::array<std::unique_ptr<Bucket>, bucketSlots> _buckets{};
-    std::array<std::atomic<Bucket*>, bucketSlots> _bucketPtrs{};
+    std::array<std::array<std::unique_ptr<Bucket>, kShards>, bucketSlots> _buckets{};
+    std::array<std::array<std::atomic<Bucket*>, kShards>, bucketSlots> _bucketPtrs{};
     std::array<std::size_t, bucketSlots> _bucketOrder{};
     std::size_t _bucketCount = 0;
 };

@@ -1,9 +1,12 @@
 #define BH_DISABLE_GLOBAL_QUEUES
 #include <BHCppHPToolKit.hpp>
 #include <array>
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 void check(bool ok, const char* message) {
@@ -143,6 +146,139 @@ void resizeAlias() {
         }
     }
 }
+
+struct BigNode : public PooledObject<BigNode> {
+    std::uint64_t payload[64]{};
+    explicit BigNode(std::uint64_t v = 0) { payload[0] = v; payload[63] = v ^ 0x55aa; }
+    void reset() override { payload[0] = payload[63] = 0; }
+};
+
+void blockPoolReclaim() {
+    for (bool sync : {false, true}) {
+        BlockMemPool pool(64, 4096, 1, sync);
+        PoolReclaimPolicy policy;
+        policy.keepIdleSegments = 1;
+        policy.maxIdleSegments = 3;
+        policy.idleCooldownMs = 1000;
+        policy.maxReclaimPerCall = 0;
+        policy.autoReclaimOnRelease = true;
+        pool.setReclaimPolicy(policy);
+
+        // Burst across multiple segments of 1024-byte blocks.
+        std::vector<BlockMemPool::ByteBlock> blocks;
+        for (int i = 0; i < 128; ++i) {
+            auto b = pool.allocate(1024);
+            std::memset(b.bytes(), i & 0x7f, 1024);
+            blocks.push_back(std::move(b));
+        }
+        const auto peakStats = pool.stats();
+        check(peakStats.totalSegments >= 5, "block pool expected multiple segments");
+
+        // Keep one block alive across the peak; release the rest.
+        auto keep = std::move(blocks.front());
+        blocks.clear();
+        const auto afterDrop = pool.stats();
+        check(afterDrop.emptySegments <= policy.maxIdleSegments, "block auto-reclaim exceeded maxIdleSegments");
+        check(keep.bytes()[0] == 0, "block kept value corrupted");
+
+        // Release last block -> now all segments empty.
+        keep = {};
+        const auto now = poolNowMs();
+        const auto beforeCooldown = pool.reclaim(now, policy);
+        check(beforeCooldown.segments == 0, "block reclaimed before cooldown");
+
+        const auto afterCooldown = pool.reclaim(now + 2000, policy);
+        check(afterCooldown.segments > 0 || pool.stats().emptySegments <= policy.keepIdleSegments,
+              "block reclaim failed after cooldown");
+        check(pool.stats().totalSegments <= policy.keepIdleSegments,
+              "block pool did not shrink to keepIdleSegments");
+
+        // Clear remaining idle segments.
+        pool.clear();
+        check(pool.stats().totalSegments == 0, "block clear left idle segments");
+    }
+}
+
+void objectPoolReclaim() {
+    SegmentedObjectPool<BigNode> pool(1, 1.0);
+    PoolReclaimPolicy policy;
+    policy.keepIdleSegments = 1;
+    policy.maxIdleSegments = 3;
+    policy.idleCooldownMs = 1000;
+    policy.maxReclaimPerCall = 0;
+    policy.autoReclaimOnRelease = true;
+    pool.setReclaimPolicy(policy);
+
+    std::vector<BigNode*> objs;
+    for (int i = 0; i < 160; ++i) {
+        objs.push_back(pool.allocate(static_cast<std::uint64_t>(i + 1)));
+    }
+    const auto peak = pool.stats();
+    check(peak.totalSegments >= 5, "object pool expected multiple segments");
+    check(peak.liveObjects == 160, "object pool live count mismatch");
+
+    // Release all but first object -> auto-reclaim should bound empty segments.
+    for (std::size_t i = 1; i < objs.size(); ++i) pool.deallocate(objs[i]);
+    const auto afterDrop = pool.stats();
+    check(afterDrop.liveObjects == 1, "object pool live count after drop");
+    check(afterDrop.emptySegments <= policy.maxIdleSegments, "object auto-reclaim exceeded maxIdleSegments");
+    check(objs[0]->payload[0] == 1 && objs[0]->payload[63] == (1u ^ 0x55aa),
+          "object pool kept item corrupted");
+
+    // Cooldown gating check.
+    pool.deallocate(objs[0]);
+    const auto now = poolNowMs();
+    check(pool.reclaim(now, policy).segments == 0, "object reclaimed before cooldown");
+    pool.reclaim(now + 2000, policy);
+    check(pool.stats().totalSegments <= policy.keepIdleSegments,
+          "object pool did not shrink to keepIdleSegments");
+
+    // Hysteresis: alloc/free within 1 segment triggers 0 reclaims.
+    const auto beforeHyst = pool.stats().reclaimedSegments;
+    for (int i = 0; i < 10; ++i) {
+        auto* p = pool.allocate(static_cast<std::uint64_t>(i));
+        pool.deallocate(p);
+    }
+    check(pool.stats().reclaimedSegments == beforeHyst, "object hysteresis violated");
+
+    // Concurrent alloc/dealloc + reclaim stress test.
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&] {
+            std::vector<BigNode*> local;
+            for (int round = 0; round < 200; ++round) {
+                for (int i = 0; i < 24; ++i) {
+                    local.push_back(pool.atomic_allocate(static_cast<std::uint64_t>(i + round)));
+                }
+                for (auto* p : local) pool.atomic_deallocate(p);
+                local.clear();
+            }
+        });
+    }
+    std::thread reclaimer([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            pool.atomic_reclaim(poolNowMs() + 5000, policy);
+        }
+    });
+    for (auto& w : workers) w.join();
+    stop.store(true, std::memory_order_relaxed);
+    reclaimer.join();
+    check(pool.atomic_stats().liveObjects == 0, "object concurrent leak");
+    pool.atomic_reclaimIdle();
+    check(pool.atomic_stats().totalSegments == 0, "object reclaimIdle left empty segments");
+
+    // Verify atomic_clear() invalidates the singleton TLS cache safely (no UAF on re-allocate).
+    auto& globalObjPool = SegmentedObjectPool<BigNode>::instance();
+    BigNode* first = globalObjPool.atomic_allocate(42u);
+    globalObjPool.atomic_deallocate(first);
+    globalObjPool.atomic_clear();
+    BigNode* second = globalObjPool.atomic_allocate(99u);
+    check(second->payload[0] == 99u && second->payload[63] == (99u ^ 0x55aa),
+          "object pool clearEpoch invalidated cache corrupted");
+    globalObjPool.atomic_deallocate(second);
+    globalObjPool.atomic_clear();
+}
 }
 
 int main() try {
@@ -157,6 +293,8 @@ int main() try {
         check(Item::live == 0, "queue item leak");
     }
     resizeAlias();
+    blockPoolReclaim();
+    objectPoolReclaim();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
