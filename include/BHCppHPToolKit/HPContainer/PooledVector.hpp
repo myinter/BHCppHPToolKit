@@ -4,6 +4,7 @@
  * PooledVector.hpp
  *
  * 基于 BlockMemPool 的动态数组容器，接口风格参考 std::vector。
+ * 配合瘦身后的 16B Block 句柄 + tagged-pointer 小对象内联存储（SBO），sizeof(PooledVector<T>) == 32B。
  */
 
 #pragma once
@@ -11,15 +12,33 @@
 #include "../Memory/BlockMemPool.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 
 template<typename T>
 class PooledVector {
+    static_assert(alignof(BlockMemPool) >= 2, "BlockMemPool alignment must leave tag bit 0 free");
+
+    static constexpr std::uintptr_t kInlineBit = 1;
+
+    struct HeapStorage {
+        BlockMemPool::ByteBlock storage;  // 16B (derives data & capacity from Segment)
+        std::size_t size = 0;             // 8B
+    };                                    // 24B total
+
+    static constexpr bool kCanInline =
+        (alignof(T) <= alignof(std::uintptr_t)) &&
+        (sizeof(T) > 0) &&
+        (sizeof(T) <= sizeof(HeapStorage) - alignof(T));
+
 public:
     using value_type = T;
     using size_type = std::size_t;
@@ -31,23 +50,33 @@ public:
     using iterator = T*;
     using const_iterator = const T*;
 
-    PooledVector() = default;
+    static constexpr size_type kInlineCapacity =
+        kCanInline
+            ? (std::min<size_type>)((sizeof(HeapStorage) - alignof(T)) / sizeof(T), 255)
+            : 0;
 
-    explicit PooledVector(BlockMemPool& pool) noexcept : _pool(&pool) {}
+    PooledVector() noexcept : _poolTag(kInlineBit) {
+        _storage.sso.size = 0;
+    }
 
-    PooledVector(BlockMemPool& pool, size_type count) : _pool(&pool) {
+    explicit PooledVector(BlockMemPool& pool) noexcept
+        : _poolTag(reinterpret_cast<std::uintptr_t>(&pool) | kInlineBit) {
+        _storage.sso.size = 0;
+    }
+
+    PooledVector(BlockMemPool& pool, size_type count) : PooledVector(pool) {
         CtorGuard guard{this};
         resize(count);
         guard.release();
     }
 
-    explicit PooledVector(size_type count) {
+    explicit PooledVector(size_type count) : PooledVector() {
         CtorGuard guard{this};
         resize(count);
         guard.release();
     }
 
-    PooledVector(size_type count, const T& value) {
+    PooledVector(size_type count, const T& value) : PooledVector() {
         CtorGuard guard{this};
         reserve(count);
         for (size_type i = 0; i < count; ++i) {
@@ -56,7 +85,7 @@ public:
         guard.release();
     }
 
-    PooledVector(std::initializer_list<T> init) {
+    PooledVector(std::initializer_list<T> init) : PooledVector() {
         CtorGuard guard{this};
         reserve(init.size());
         for (const auto& value : init) {
@@ -65,9 +94,11 @@ public:
         guard.release();
     }
 
-    PooledVector(const PooledVector& other) : _pool(other._pool) {
+    PooledVector(const PooledVector& other)
+        : _poolTag(reinterpret_cast<std::uintptr_t>(other.poolPtr()) | kInlineBit) {
+        _storage.sso.size = 0;
         CtorGuard guard{this};
-        reserve(other._size);
+        reserve(other.size());
         for (const auto& value : other) {
             emplace_back(value);
         }
@@ -75,18 +106,37 @@ public:
     }
 
     PooledVector(PooledVector&& other) noexcept
-        : _pool(other._pool),
-          _storage(std::move(other._storage)),
-          _data(other._data),
-          _size(other._size),
-          _capacity(other._capacity) {
-        other._data = nullptr;
-        other._size = 0;
-        other._capacity = 0;
+        : _poolTag(other._poolTag) {
+        if (other.isInline()) {
+            _storage.sso.size = 0;
+            if constexpr (kCanInline) {
+                const size_type n = other._storage.sso.size;
+                T* dst = inlineData();
+                T* src = other.inlineData();
+                if constexpr (std::is_trivially_copyable_v<T>) {
+                    if (n > 0) std::memcpy(dst, src, n * sizeof(T));
+                } else {
+                    for (size_type i = 0; i < n; ++i) {
+                        new (dst + i) T(std::move(src[i]));
+                        src[i].~T();
+                    }
+                }
+                _storage.sso.size = static_cast<std::uint8_t>(n);
+                other._storage.sso.size = 0;
+            }
+        } else {
+            new (&_storage.heap) HeapStorage{
+                std::move(other._storage.heap.storage),
+                other._storage.heap.size};
+            other.resetHeapToEmptyInline();
+        }
     }
 
     ~PooledVector() {
-        destroy_elements(0, _size);
+        destroy_elements(0, size());
+        if (!isInline()) {
+            _storage.heap.~HeapStorage();
+        }
     }
 
     PooledVector& operator=(const PooledVector& other) {
@@ -95,13 +145,11 @@ public:
         }
 
         clear();
-        if (_pool != other._pool) {
-            _storage = {};
-            _data = nullptr;
-            _capacity = 0;
+        if (poolPtr() != other.poolPtr() && !isInline()) {
+            resetHeapToEmptyInline();
         }
-        _pool = other._pool;
-        reserve(other._size);
+        _poolTag = reinterpret_cast<std::uintptr_t>(other.poolPtr()) | (isInline() ? kInlineBit : 0);
+        reserve(other.size());
         for (const auto& value : other) {
             emplace_back(value);
         }
@@ -113,73 +161,100 @@ public:
             return *this;
         }
 
-        destroy_elements(0, _size);
-        _storage = std::move(other._storage);
-        _pool = other._pool;
-        _data = other._data;
-        _size = other._size;
-        _capacity = other._capacity;
+        destroy_elements(0, size());
+        if (!isInline()) {
+            _storage.heap.~HeapStorage();
+        }
 
-        other._data = nullptr;
-        other._size = 0;
-        other._capacity = 0;
+        _poolTag = other._poolTag;
+        if (other.isInline()) {
+            _storage.sso.size = 0;
+            if constexpr (kCanInline) {
+                const size_type n = other._storage.sso.size;
+                T* dst = inlineData();
+                T* src = other.inlineData();
+                if constexpr (std::is_trivially_copyable_v<T>) {
+                    if (n > 0) std::memcpy(dst, src, n * sizeof(T));
+                } else {
+                    for (size_type i = 0; i < n; ++i) {
+                        new (dst + i) T(std::move(src[i]));
+                        src[i].~T();
+                    }
+                }
+                _storage.sso.size = static_cast<std::uint8_t>(n);
+                other._storage.sso.size = 0;
+            }
+        } else {
+            new (&_storage.heap) HeapStorage{
+                std::move(other._storage.heap.storage),
+                other._storage.heap.size};
+            other.resetHeapToEmptyInline();
+        }
         return *this;
     }
 
+    bool isInline() const noexcept { return (_poolTag & kInlineBit) != 0; }
+
     reference at(size_type pos) {
-        if (pos >= _size) {
+        if (pos >= size()) {
             throw std::out_of_range("PooledVector::at out of range");
         }
-        return _data[pos];
+        return data()[pos];
     }
 
     const_reference at(size_type pos) const {
-        if (pos >= _size) {
+        if (pos >= size()) {
             throw std::out_of_range("PooledVector::at out of range");
         }
-        return _data[pos];
+        return data()[pos];
     }
 
-    reference operator[](size_type pos) noexcept { return _data[pos]; }
-    const_reference operator[](size_type pos) const noexcept { return _data[pos]; }
-    reference front() noexcept { return _data[0]; }
-    const_reference front() const noexcept { return _data[0]; }
-    reference back() noexcept { return _data[_size - 1]; }
-    const_reference back() const noexcept { return _data[_size - 1]; }
-    pointer data() noexcept { return _data; }
-    const_pointer data() const noexcept { return _data; }
+    reference operator[](size_type pos) noexcept { return data()[pos]; }
+    const_reference operator[](size_type pos) const noexcept { return data()[pos]; }
+    reference front() noexcept { return data()[0]; }
+    const_reference front() const noexcept { return data()[0]; }
+    reference back() noexcept { return data()[size() - 1]; }
+    const_reference back() const noexcept { return data()[size() - 1]; }
+    pointer data() noexcept { return dataPtr(); }
+    const_pointer data() const noexcept { return dataPtr(); }
 
-    iterator begin() noexcept { return _data; }
-    const_iterator begin() const noexcept { return _data; }
-    const_iterator cbegin() const noexcept { return _data; }
-    iterator end() noexcept { return _data + _size; }
-    const_iterator end() const noexcept { return _data + _size; }
-    const_iterator cend() const noexcept { return _data + _size; }
+    iterator begin() noexcept { return dataPtr(); }
+    const_iterator begin() const noexcept { return dataPtr(); }
+    const_iterator cbegin() const noexcept { return dataPtr(); }
+    iterator end() noexcept { return dataPtr() + size(); }
+    const_iterator end() const noexcept { return dataPtr() + size(); }
+    const_iterator cend() const noexcept { return dataPtr() + size(); }
 
-    bool empty() const noexcept { return _size == 0; }
-    size_type size() const noexcept { return _size; }
-    size_type capacity() const noexcept { return _capacity; }
+    bool empty() const noexcept { return size() == 0; }
+    size_type size() const noexcept {
+        return isInline() ? static_cast<size_type>(_storage.sso.size) : _storage.heap.size;
+    }
+    size_type capacity() const noexcept {
+        return isInline() ? kInlineCapacity : (_storage.heap.storage.byte_capacity() / sizeof(T));
+    }
 
     void reserve(size_type newCapacity) {
-        if (newCapacity <= _capacity) {
+        if (newCapacity <= capacity()) {
             return;
         }
-        if (newCapacity > std::numeric_limits<size_type>::max() / sizeof(T)) {
+        if (newCapacity > (std::numeric_limits<size_type>::max)() / sizeof(T)) {
             throw std::bad_array_new_length();
         }
 
+        const size_type oldSize = size();
+        T* oldData = dataPtr();
         auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * newCapacity, sizeof(T)));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
 
         if constexpr (std::is_trivially_copyable_v<T>) {
-            if (_size > 0) {
-                std::memcpy(newData, _data, _size * sizeof(T));
+            if (oldSize > 0) {
+                std::memcpy(newData, oldData, oldSize * sizeof(T));
             }
         } else {
             size_type i = 0;
             try {
-                for (; i < _size; ++i) {
-                    new (newData + i) T(std::move_if_noexcept(_data[i]));
+                for (; i < oldSize; ++i) {
+                    new (newData + i) T(std::move_if_noexcept(oldData[i]));
                 }
             } catch (...) {
                 for (size_type j = 0; j < i; ++j) {
@@ -189,36 +264,63 @@ public:
             }
         }
 
-        destroy_elements(0, _size);
-        _storage = std::move(newStorage);
-        _data = newData;
-        _capacity = _storage.byte_capacity() / sizeof(T);
+        destroy_elements(0, oldSize);
+        replaceWithHeap(std::move(newStorage), oldSize);
     }
 
     void shrink_to_fit() {
-        if (_size == _capacity) {
+        if (isInline()) {
             return;
         }
-        if (_size == 0) {
-            clear();
-            _storage = {};
-            _data = nullptr;
-            _capacity = 0;
+        const size_type curSize = _storage.heap.size;
+        const size_type curCap = _storage.heap.storage.byte_capacity() / sizeof(T);
+        if (curSize == curCap) {
             return;
+        }
+        if (curSize == 0) {
+            resetHeapToEmptyInline();
+            return;
+        }
+        if constexpr (kCanInline && (std::is_trivially_copyable_v<T> || std::is_nothrow_move_constructible_v<T>)) {
+            if (curSize <= kInlineCapacity) {
+                alignas(T) unsigned char tmp[sizeof(T) * kInlineCapacity];
+                T* tmpPtr = reinterpret_cast<T*>(tmp);
+                T* oldData = reinterpret_cast<T*>(_storage.heap.storage.bytes());
+                if constexpr (std::is_trivially_copyable_v<T>) {
+                    std::memcpy(tmpPtr, oldData, curSize * sizeof(T));
+                } else {
+                    for (size_type i = 0; i < curSize; ++i) {
+                        new (tmpPtr + i) T(std::move(oldData[i]));
+                        oldData[i].~T();
+                    }
+                }
+                _storage.heap.~HeapStorage();
+                _poolTag |= kInlineBit;
+                T* dst = inlineData();
+                if constexpr (std::is_trivially_copyable_v<T>) {
+                    std::memcpy(dst, tmpPtr, curSize * sizeof(T));
+                } else {
+                    for (size_type i = 0; i < curSize; ++i) {
+                        new (dst + i) T(std::move(tmpPtr[i]));
+                        tmpPtr[i].~T();
+                    }
+                }
+                _storage.sso.size = static_cast<std::uint8_t>(curSize);
+                return;
+            }
         }
 
-        auto newStorage = storagePool().allocate(sizeof(T) * _size);
+        auto newStorage = storagePool().allocate(sizeof(T) * curSize);
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
+        T* oldData = reinterpret_cast<T*>(_storage.heap.storage.bytes());
 
         if constexpr (std::is_trivially_copyable_v<T>) {
-            if (_size > 0) {
-                std::memcpy(newData, _data, _size * sizeof(T));
-            }
+            std::memcpy(newData, oldData, curSize * sizeof(T));
         } else {
             size_type i = 0;
             try {
-                for (; i < _size; ++i) {
-                    new (newData + i) T(std::move_if_noexcept(_data[i]));
+                for (; i < curSize; ++i) {
+                    new (newData + i) T(std::move_if_noexcept(oldData[i]));
                 }
             } catch (...) {
                 for (size_type j = 0; j < i; ++j) {
@@ -228,71 +330,73 @@ public:
             }
         }
 
-        destroy_elements(0, _size);
-        _storage = std::move(newStorage);
-        _data = newData;
-        _capacity = _storage.byte_capacity() / sizeof(T);
+        destroy_elements(0, curSize);
+        _storage.heap.storage = std::move(newStorage);
     }
 
     void clear() noexcept {
-        destroy_elements(0, _size);
-        _size = 0;
+        destroy_elements(0, size());
+        setSize(0);
     }
 
     template<typename... Args>
     reference emplace_back(Args&&... args) {
-        if (_size < _capacity) {
-            new (_data + _size) T(std::forward<Args>(args)...);
-            ++_size;
-            return back();
+        const size_type curSize = size();
+        const size_type curCap = capacity();
+        if (curSize < curCap) {
+            T* dst = dataPtr();
+            new (dst + curSize) T(std::forward<Args>(args)...);
+            setSize(curSize + 1);
+            return dst[curSize];
         }
-        const size_type nextCapacity = _capacity == 0
+        const size_type nextCapacity = curCap == 0
             ? 1
-            : (_capacity > std::numeric_limits<size_type>::max() / 2
-                ? std::numeric_limits<size_type>::max()
-                : _capacity * 2);
-        if (nextCapacity > std::numeric_limits<size_type>::max() / sizeof(T)) {
+            : (curCap > (std::numeric_limits<size_type>::max)() / 2
+                ? (std::numeric_limits<size_type>::max)()
+                : curCap * 2);
+        if (nextCapacity > (std::numeric_limits<size_type>::max)() / sizeof(T)) {
             throw std::bad_array_new_length();
         }
         auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * nextCapacity, sizeof(T)));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
+        T* oldData = dataPtr();
         // 先在旧缓冲仍有效时构造新元素，确保 push_back(v[0]) 等自引用参数在扩容期间不会失效。
-        new (newData + _size) T(std::forward<Args>(args)...);
+        new (newData + curSize) T(std::forward<Args>(args)...);
         size_type i = 0;
         try {
-            for (; i < _size; ++i) {
-                new (newData + i) T(std::move_if_noexcept(_data[i]));
+            for (; i < curSize; ++i) {
+                new (newData + i) T(std::move_if_noexcept(oldData[i]));
             }
         } catch (...) {
             for (size_type j = 0; j < i; ++j) {
                 newData[j].~T();
             }
-            newData[_size].~T();
+            newData[curSize].~T();
             throw;
         }
-        destroy_elements(0, _size);
-        _storage = std::move(newStorage);
-        _data = newData;
-        _capacity = _storage.byte_capacity() / sizeof(T);
-        ++_size;
-        return back();
+        destroy_elements(0, curSize);
+        replaceWithHeap(std::move(newStorage), curSize + 1);
+        return newData[curSize];
     }
 
     void push_back(const T& value) { emplace_back(value); }
     void push_back(T&& value) { emplace_back(std::move(value)); }
 
     void pop_back() {
-        if (_size == 0) {
+        const size_type curSize = size();
+        if (curSize == 0) {
             return;
         }
-        --_size;
-        _data[_size].~T();
+        const size_type nextSize = curSize - 1;
+        setSize(nextSize);
+        dataPtr()[nextSize].~T();
     }
 
     template<typename... Args>
     iterator emplace(const_iterator pos, Args&&... args) {
         const size_type index = static_cast<size_type>(pos - cbegin());
-        if (index == _size) {
+        const size_type curSize = size();
+        if (index == curSize) {
             emplace_back(std::forward<Args>(args)...);
             return begin() + index;
         }
@@ -301,18 +405,19 @@ public:
         T temp(std::forward<Args>(args)...);
         ensure_capacity_for_one_more();
 
-        new (_data + _size) T(std::move_if_noexcept(_data[_size - 1]));
+        T* dst = dataPtr();
+        new (dst + curSize) T(std::move_if_noexcept(dst[curSize - 1]));
         try {
-            for (size_type i = _size - 1; i > index; --i) {
-                _data[i] = std::move_if_noexcept(_data[i - 1]);
+            for (size_type i = curSize - 1; i > index; --i) {
+                dst[i] = std::move_if_noexcept(dst[i - 1]);
             }
-            _data[index] = std::move(temp);
+            dst[index] = std::move(temp);
         } catch (...) {
-            _data[_size].~T();
+            dst[curSize].~T();
             throw;
         }
-        ++_size;
-        return begin() + index;
+        setSize(curSize + 1);
+        return dst + index;
     }
 
     iterator insert(const_iterator pos, const T& value) { return emplace(pos, value); }
@@ -320,54 +425,60 @@ public:
 
     iterator erase(const_iterator pos) {
         const size_type index = static_cast<size_type>(pos - cbegin());
-        if (index >= _size) {
+        const size_type curSize = size();
+        if (index >= curSize) {
             return end();
         }
 
-        for (size_type i = index; i + 1 < _size; ++i) {
-            _data[i] = std::move_if_noexcept(_data[i + 1]);
+        T* dst = dataPtr();
+        for (size_type i = index; i + 1 < curSize; ++i) {
+            dst[i] = std::move_if_noexcept(dst[i + 1]);
         }
-        --_size;
-        _data[_size].~T();
-        return begin() + index;
+        const size_type nextSize = curSize - 1;
+        setSize(nextSize);
+        dst[nextSize].~T();
+        return dst + index;
     }
 
     void resize(size_type count) {
-        if (count < _size) {
-            destroy_elements(count, _size);
-            _size = count;
+        const size_type curSize = size();
+        if (count < curSize) {
+            destroy_elements(count, curSize);
+            setSize(count);
             return;
         }
 
         reserve(count);
         if constexpr (std::is_trivial_v<T>) {
-            if (count > _size) {
-                std::memset(_data + _size, 0, (count - _size) * sizeof(T));
-                _size = count;
+            if (count > curSize) {
+                std::memset(dataPtr() + curSize, 0, (count - curSize) * sizeof(T));
+                setSize(count);
             }
         } else {
-            while (_size < count) {
+            while (size() < count) {
                 emplace_back();
             }
         }
     }
 
     void resize(size_type count, const value_type& value) {
-        if (count < _size) {
-            destroy_elements(count, _size);
-            _size = count;
+        const size_type curSize = size();
+        if (count < curSize) {
+            destroy_elements(count, curSize);
+            setSize(count);
             return;
         }
 
         // 若需要扩容且传入引用指向当前容器内部元素，先复制保存以避免 reserve() 后悬垂。
-        if (count > _capacity && _size > 0) {
+        if (count > capacity() && curSize > 0) {
             const value_type* valPtr = std::addressof(value);
-            const bool aliases = !std::less<const value_type*>{}(valPtr, _data) &&
-                                 std::less<const value_type*>{}(valPtr, _data + _size);
+            T* curData = dataPtr();
+            const bool aliases = !std::less<const value_type*>{}(valPtr, curData) &&
+                                 std::less<const value_type*>{}(valPtr, curData + curSize);
             if (aliases) {
                 value_type copy(value);
                 reserve(count);
-                while (_size < count) {
+                while (size() < count) {
                     emplace_back(copy);
                 }
                 return;
@@ -375,12 +486,26 @@ public:
         }
 
         reserve(count);
-        while (_size < count) {
+        while (size() < count) {
             emplace_back(value);
         }
     }
 
 private:
+    struct InlineStorage {
+        std::uint8_t size = 0;
+        alignas(kCanInline ? alignof(T) : 1) unsigned char raw[kCanInline ? sizeof(T) * kInlineCapacity : 1]{};
+    };
+
+    union Storage {
+        Storage() noexcept {}
+        ~Storage() noexcept {}
+        HeapStorage heap;
+        InlineStorage sso;
+    };
+
+    static_assert(sizeof(InlineStorage) <= sizeof(HeapStorage), "InlineStorage must fit in HeapStorage");
+
     struct CtorGuard {
         PooledVector* self;
         void release() noexcept { self = nullptr; }
@@ -391,35 +516,84 @@ private:
         }
     };
 
+    BlockMemPool* poolPtr() const noexcept {
+        return reinterpret_cast<BlockMemPool*>(_poolTag & ~kInlineBit);
+    }
+
     BlockMemPool& storagePool() const {
-        if (_pool) return *_pool;
+        if (auto* p = poolPtr()) return *p;
         return BlockMemPool::global();
     }
 
+    T* inlineData() noexcept {
+        return reinterpret_cast<T*>(_storage.sso.raw);
+    }
+
+    const T* inlineData() const noexcept {
+        return reinterpret_cast<const T*>(_storage.sso.raw);
+    }
+
+    T* dataPtr() noexcept {
+        if (isInline()) {
+            return kCanInline ? inlineData() : nullptr;
+        }
+        return reinterpret_cast<T*>(_storage.heap.storage.bytes());
+    }
+
+    const T* dataPtr() const noexcept {
+        if (isInline()) {
+            return kCanInline ? inlineData() : nullptr;
+        }
+        return reinterpret_cast<const T*>(_storage.heap.storage.bytes());
+    }
+
+    void setSize(size_type newSize) noexcept {
+        if (isInline()) {
+            _storage.sso.size = static_cast<std::uint8_t>(newSize);
+        } else {
+            _storage.heap.size = newSize;
+        }
+    }
+
+    void resetHeapToEmptyInline() noexcept {
+        _storage.heap.~HeapStorage();
+        _poolTag |= kInlineBit;
+        _storage.sso.size = 0;
+    }
+
+    void replaceWithHeap(BlockMemPool::ByteBlock&& block, size_type newSize) noexcept {
+        if (isInline()) {
+            new (&_storage.heap) HeapStorage{std::move(block), newSize};
+            _poolTag &= ~kInlineBit;
+        } else {
+            _storage.heap.storage = std::move(block);
+            _storage.heap.size = newSize;
+        }
+    }
+
     void ensure_capacity_for_one_more() {
-        if (_size < _capacity) {
+        if (size() < capacity()) {
             return;
         }
-        const size_type nextCapacity = _capacity == 0
+        const size_type curCap = capacity();
+        const size_type nextCapacity = curCap == 0
             ? 1
-            : (_capacity > std::numeric_limits<size_type>::max() / 2
-                ? std::numeric_limits<size_type>::max()
-                : _capacity * 2);
+            : (curCap > (std::numeric_limits<size_type>::max)() / 2
+                ? (std::numeric_limits<size_type>::max)()
+                : curCap * 2);
         reserve(nextCapacity);
     }
 
     void destroy_elements(size_type from, size_type to) noexcept {
-        if (!std::is_trivially_destructible<T>::value) {
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            T* dst = dataPtr();
             for (size_type i = from; i < to; ++i) {
-                _data[i].~T();
+                dst[i].~T();
             }
         }
     }
 
 private:
-    BlockMemPool* _pool = nullptr;
-    BlockMemPool::ByteBlock _storage;
-    T* _data = nullptr;
-    size_type _size = 0;
-    size_type _capacity = 0;
+    std::uintptr_t _poolTag = kInlineBit;
+    Storage _storage;
 };

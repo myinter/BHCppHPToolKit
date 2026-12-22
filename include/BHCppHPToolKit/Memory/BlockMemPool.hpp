@@ -51,9 +51,7 @@ public:
         Block(const Block& other) noexcept
             : _segment(other._segment),
               _slotIndex(other._slotIndex),
-              _data(other._data),
-              _byteSize(other._byteSize),
-              _byteCapacity(other._byteCapacity) {
+              _byteSize(other._byteSize) {
             retain();
         }
 
@@ -66,9 +64,7 @@ public:
 
             _segment = other._segment;
             _slotIndex = other._slotIndex;
-            _data = other._data;
             _byteSize = other._byteSize;
-            _byteCapacity = other._byteCapacity;
 
             retain();
             return *this;
@@ -77,9 +73,7 @@ public:
         Block(Block&& other) noexcept
             : _segment(other._segment),
               _slotIndex(other._slotIndex),
-              _data(other._data),
-              _byteSize(other._byteSize),
-              _byteCapacity(other._byteCapacity) {
+              _byteSize(other._byteSize) {
             other.detach();
         }
 
@@ -92,9 +86,7 @@ public:
 
             _segment = other._segment;
             _slotIndex = other._slotIndex;
-            _data = other._data;
             _byteSize = other._byteSize;
-            _byteCapacity = other._byteCapacity;
 
             other.detach();
             return *this;
@@ -104,19 +96,32 @@ public:
             release();
         }
 
-        T* data() noexcept { return reinterpret_cast<T*>(_data); }
-        const T* data() const noexcept { return reinterpret_cast<const T*>(_data); }
+        T* data() noexcept { return reinterpret_cast<T*>(bytes()); }
+        const T* data() const noexcept { return reinterpret_cast<const T*>(bytes()); }
 
-        uint8_t* bytes() noexcept { return _data; }
-        const uint8_t* bytes() const noexcept { return _data; }
+        uint8_t* bytes() noexcept {
+            return _segment
+                ? _segment->data + static_cast<std::size_t>(_slotIndex) * _segment->blockSize
+                : nullptr;
+        }
+        const uint8_t* bytes() const noexcept {
+            return _segment
+                ? _segment->data + static_cast<std::size_t>(_slotIndex) * _segment->blockSize
+                : nullptr;
+        }
 
-        std::size_t size() const noexcept { return _byteSize / sizeof(T); }
-        std::size_t capacity() const noexcept { return _byteCapacity / sizeof(T); }
-        std::size_t byte_size() const noexcept { return _byteSize; }
-        std::size_t byte_capacity() const noexcept { return _byteCapacity; }
+        std::size_t size() const noexcept { return static_cast<std::size_t>(_byteSize) / sizeof(T); }
+        std::size_t capacity() const noexcept { return byte_capacity() / sizeof(T); }
+        std::size_t byte_size() const noexcept { return static_cast<std::size_t>(_byteSize); }
+        std::size_t byte_capacity() const noexcept {
+            return _segment ? static_cast<std::size_t>(_segment->blockSize) : 0;
+        }
+        void set_byte_size(std::size_t bytes) noexcept {
+            _byteSize = static_cast<std::uint32_t>(bytes);
+        }
 
         bool empty() const noexcept { return _byteSize == 0; }
-        explicit operator bool() const noexcept { return _data != nullptr; }
+        explicit operator bool() const noexcept { return _segment != nullptr; }
 
         std::size_t use_count() const noexcept;
 
@@ -139,27 +144,25 @@ public:
         Block<U> as() const noexcept {
             static_assert(std::is_trivially_copyable<U>::value,
                           "Block<U> requires U to be trivially copyable");
-            if (_data == nullptr || (_byteSize % sizeof(U)) != 0 || (_byteCapacity % sizeof(U)) != 0 ||
-                (reinterpret_cast<std::uintptr_t>(_data) % alignof(U)) != 0) {
+            const uint8_t* ptr = bytes();
+            const std::size_t cap = byte_capacity();
+            if (ptr == nullptr || (_byteSize % sizeof(U)) != 0 || (cap % sizeof(U)) != 0 ||
+                (reinterpret_cast<std::uintptr_t>(ptr) % alignof(U)) != 0) {
                 return {};
             }
-            return Block<U>(_segment, _slotIndex, _data, _byteSize, _byteCapacity, true);
+            return Block<U>(_segment, _slotIndex, _byteSize, true);
         }
 
     private:
         friend class BlockMemPool;
 
         Block(Segment* segment,
-              std::size_t slotIndex,
-              uint8_t* data,
-              std::size_t byteSize,
-              std::size_t byteCapacity,
+              std::uint32_t slotIndex,
+              std::uint32_t byteSize,
               bool addRef) noexcept
             : _segment(segment),
               _slotIndex(slotIndex),
-              _data(data),
-              _byteSize(byteSize),
-              _byteCapacity(byteCapacity) {
+              _byteSize(byteSize) {
             if (addRef) {
                 retain();
             }
@@ -171,16 +174,12 @@ public:
         void detach() noexcept {
             _segment = nullptr;
             _slotIndex = 0;
-            _data = nullptr;
             _byteSize = 0;
-            _byteCapacity = 0;
         }
 
         Segment* _segment = nullptr;
-        std::size_t _slotIndex = 0;
-        uint8_t* _data = nullptr;
-        std::size_t _byteSize = 0;
-        std::size_t _byteCapacity = 0;
+        std::uint32_t _slotIndex = 0;
+        std::uint32_t _byteSize = 0;
     };
 
     using ByteBlock = Block<uint8_t>;
@@ -248,6 +247,9 @@ public:
         if (requestedBytes == 0) {
             return {};
         }
+        if (requestedBytes > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::bad_alloc();
+        }
 
         const auto index = sizeClass(std::max(requestedBytes, _minBlockSize));
         if (!synchronized_) return allocateLocal(index, requestedBytes, zeroInitialize);
@@ -291,7 +293,7 @@ public:
         }
         const std::size_t requestedBytes = sizeof(T) * count;
         ByteBlock block = allocate(requestedBytes, zeroInitialize);
-        Block<T> typedBlock(block._segment, block._slotIndex, block._data, requestedBytes, block._byteCapacity, false);
+        Block<T> typedBlock(block._segment, block._slotIndex, block._byteSize, false);
         block.detach();
         return typedBlock;
     }
@@ -734,7 +736,7 @@ private:
         segment.localRefs[slot] = 1;
         auto* data = segment.data + static_cast<std::size_t>(slot) * segment.blockSize;
         if (zeroInitialize) std::memset(data, 0, bytes);
-        return ByteBlock(&segment, slot, data, bytes, segment.blockSize, false);
+        return ByteBlock(&segment, slot, static_cast<std::uint32_t>(bytes), false);
     }
 
     static void releaseLocal(Segment& segment, std::size_t slot) noexcept {
@@ -805,7 +807,7 @@ private:
 
         auto* data = segment->data + slot * segment->blockSize;
         if (zeroInitialize) std::memset(data, 0, bytes);
-        return ByteBlock(segment, slot, data, bytes, segment->blockSize, false);
+        return ByteBlock(segment, static_cast<std::uint32_t>(slot), static_cast<std::uint32_t>(bytes), false);
     }
 
     static std::size_t tlsShard() noexcept {

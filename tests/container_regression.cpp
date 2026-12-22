@@ -279,6 +279,167 @@ void objectPoolReclaim() {
     globalObjPool.atomic_deallocate(second);
     globalObjPool.atomic_clear();
 }
+
+void taggedInlineStringAndVector() {
+    // Verify slimmed Block handle and container sizes.
+    static_assert(sizeof(BlockMemPool::ByteBlock) == 16, "BlockMemPool::ByteBlock should be 16B");
+    static_assert(sizeof(PooledString) == 24, "PooledString should be 24B");
+    static_assert(sizeof(PooledVector<int>) == 32, "PooledVector<int> should be 32B");
+    static_assert(PooledString::kInlineCapacity == 14, "PooledString SSO should be 14B");
+    static_assert(PooledVector<int>::kInlineCapacity == 5, "PooledVector<int> SBO should be 5 ints");
+
+    // 1. PooledString inline storage (zero pool allocation).
+    BlockMemPool pool;
+    {
+        PooledString s(pool);
+        check(s.isInline() && s.empty() && s.capacity() == PooledString::kInlineCapacity,
+              "empty string should start inline");
+        check(s.data()[0] == '\0' && s.isInline(), "non-const data() must not allocate");
+        check(pool.stats().liveObjects == 0, "inline empty string allocated");
+
+        const std::string maxInline(PooledString::kInlineCapacity, 'a');
+        s.assign(maxInline);
+        check(s.isInline() && s.view() == maxInline && s.c_str()[s.size()] == '\0',
+              "max inline string stays inline");
+        check(pool.stats().liveObjects == 0, "max inline string allocated");
+
+        // Self-aliasing assign/append while inline.
+        s.assign(s.view().substr(2, 10));
+        check(s.isInline() && s.size() == 10 && s.view() == std::string(10, 'a'),
+              "inline self-alias assign failed");
+
+        // Inline -> heap triggered by reserve().
+        s.reserve(PooledString::kInlineCapacity + 1);
+        check(!s.isInline() && s.view() == std::string(10, 'a'),
+              "reserve past inline capacity must move to heap");
+        check(pool.stats().liveObjects == 1, "heap string should allocate once");
+
+        // Self-aliasing append crossing inline -> heap boundary.
+        PooledString s2(pool);
+        s2.assign(std::string(PooledString::kInlineCapacity, 'b'));
+        check(s2.isInline(), "s2 should be inline");
+        s2.append(s2.view());
+        check(!s2.isInline() && s2.view() == std::string(PooledString::kInlineCapacity * 2, 'b'),
+              "inline->heap self-alias append failed");
+
+        // Move from heap leaves moved-from in empty inline state.
+        PooledString moved(std::move(s2));
+        check(!moved.isInline() && s2.isInline() && s2.empty(),
+              "move from heap string should reset source inline");
+
+        // Inline move & copy keep inline storage.
+        PooledString small("hello", pool);
+        PooledString smallCopy(small);
+        PooledString smallMoved(std::move(small));
+        check(smallCopy.isInline() && smallCopy.view() == "hello", "inline copy failed");
+        check(smallMoved.isInline() && smallMoved.view() == "hello" && small.empty(),
+              "inline move failed");
+    }
+    check(pool.stats().liveObjects == 0, "string pool leak");
+
+    // 2. PooledVector<int> inline storage, growth, shrink_to_fit back to inline.
+    {
+        PooledVector<int> v(pool);
+        check(v.isInline() && v.capacity() == PooledVector<int>::kInlineCapacity,
+              "empty vector should start inline");
+        for (int i = 0; i < static_cast<int>(PooledVector<int>::kInlineCapacity); ++i) {
+            v.push_back(i);
+        }
+        check(v.isInline() && pool.stats().liveObjects == 0,
+              "inline vector must not allocate");
+
+        // Self-referential push_back crossing inline -> heap.
+        v.push_back(v[0]);
+        check(!v.isInline() && v.back() == 0 && v.size() == PooledVector<int>::kInlineCapacity + 1,
+              "vector inline->heap transition failed");
+        check(pool.stats().liveObjects == 1, "heap vector should allocate once");
+
+        // Shrink back to inline.
+        v.resize(4);
+        v.shrink_to_fit();
+        check(v.isInline() && v.size() == 4 && v[0] == 0 && v[3] == 3,
+              "vector shrink_to_fit should return to inline");
+        check(pool.stats().liveObjects == 0, "shrunk vector must release pool block");
+
+        // reserve() past inline capacity allocates immediately.
+        v.reserve(PooledVector<int>::kInlineCapacity + 5);
+        check(!v.isInline() && v.size() == 4, "vector reserve past inline must allocate");
+
+        // shrink_to_fit() on empty heap vector releases back to inline.
+        v.clear();
+        v.shrink_to_fit();
+        check(v.isInline() && v.empty() && pool.stats().liveObjects == 0,
+              "empty shrunk vector should return to inline");
+    }
+    check(pool.stats().liveObjects == 0, "int vector pool leak");
+
+    // 3. Large element type (> inline budget) has kInlineCapacity == 0 and still works.
+    struct LargeElem {
+        unsigned char bytes[96]{};
+    };
+    static_assert(PooledVector<LargeElem>::kInlineCapacity == 0,
+                  "large element should disable inline storage");
+    {
+        PooledVector<LargeElem> lv(pool);
+        check(lv.isInline() && lv.empty(), "empty large vector starts inline");
+        lv.emplace_back();
+        check(!lv.isInline() && lv.size() == 1, "large vector allocates on first element");
+    }
+    check(pool.stats().liveObjects == 0, "large vector pool leak");
+}
+
+void stringNumericConversions() {
+    BlockMemPool pool;
+    {
+        // Short integers stay inline (zero pool allocation).
+        auto sInt = PooledString::fromNumber(-42, 10, pool);
+        check(sInt.isInline() && sInt.view() == "-42" && pool.stats().liveObjects == 0,
+              "fromNumber short int inline");
+        check(sInt.parse<int>() == -42, "parse int");
+        check(!sInt.parse<std::uint64_t>().has_value(), "negative into unsigned rejected");
+
+        // Extreme 64-bit values round-trip cleanly (transition to heap).
+        const auto sMin = PooledString::fromNumber(std::numeric_limits<std::int64_t>::min(), 10, pool);
+        check(sMin.parse<std::int64_t>() == std::numeric_limits<std::int64_t>::min(),
+              "int64 min roundtrip");
+        const auto sMax = PooledString::fromNumber(std::numeric_limits<std::uint64_t>::max(), 10, pool);
+        check(sMax.parse<std::uint64_t>() == std::numeric_limits<std::uint64_t>::max(),
+              "uint64 max roundtrip");
+
+        // Custom base (hex, binary).
+        auto sHex = PooledString::fromNumber(0xdeadbeefu, 16, pool);
+        check(sHex.isInline() && sHex.view() == "deadbeef", "hex format");
+        check(sHex.parse<std::uint32_t>(16) == 0xdeadbeefu, "hex parse");
+        auto sBin = PooledString::fromNumber(10, 2, pool);
+        check(sBin.view() == "1010" && sBin.parse<int>(2) == 10, "binary roundtrip");
+
+        // Floating-point round-trip and fixed precision.
+        const double pi = -3.141592653589793;
+        auto sPi = PooledString::fromNumber(pi, std::chars_format::general, pool);
+        double parsedPi = 0.0;
+        check(sPi.tryParse(parsedPi) && parsedPi == pi, "double roundtrip");
+
+        auto sFixed = PooledString::fromNumber(12.3456, std::chars_format::fixed, 2, pool);
+        check(sFixed.isInline() && sFixed.view() == "12.35", "fixed precision format");
+
+        // appendNumber chaining (inline -> heap).
+        PooledString chain("id=", pool);
+        chain.appendNumber(123).append(",x=").appendNumber(4.5);
+        check(chain.isInline() && chain.view() == "id=123,x=4.5", "appendNumber inline chain");
+        chain.append(",y=").appendNumber(9876543210ULL);
+        check(!chain.isInline() && chain.view() == "id=123,x=4.5,y=9876543210",
+              "appendNumber crosses to heap");
+
+        // Strict parse rejections & parseOr fallback.
+        check(!PooledString("", pool).parse<int>().has_value(), "empty rejected");
+        check(!PooledString("123abc", pool).parse<int>().has_value(), "trailing garbage rejected");
+        check(!PooledString("999999999999999999999999", pool).parse<std::int64_t>().has_value(),
+              "overflow rejected");
+        check(PooledString("bad", pool).parseOr<int>(77) == 77, "parseOr fallback");
+        check(PooledString("12.5", pool).parseOr<double>(0.0) == 12.5, "parseOr double");
+    }
+    check(pool.stats().liveObjects == 0, "numeric conversion pool leak");
+}
 }
 
 int main() try {
@@ -295,6 +456,8 @@ int main() try {
     resizeAlias();
     blockPoolReclaim();
     objectPoolReclaim();
+    taggedInlineStringAndVector();
+    stringNumericConversions();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
