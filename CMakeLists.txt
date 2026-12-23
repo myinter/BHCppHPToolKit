@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     BHCppHPToolKit
-    VERSION 0.2.16
+    VERSION 0.2.17
     DESCRIPTION "A header-only high-performance C++ toolkit"
     LANGUAGES CXX
 )
