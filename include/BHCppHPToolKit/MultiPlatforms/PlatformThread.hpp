@@ -45,11 +45,16 @@ enum class CPUCoreType {
 
 // CPU类型信息结构体 / CPU type information struct
 struct CPUCoreInfo {
-    unsigned int index;
-    CPUCoreType type;
+    unsigned int index = 0;           // 逻辑核 ID / Logical CPU index
+    CPUCoreType type = CPUCoreType::Unknown;
+    unsigned int physicalCoreId = 0;  // 所属物理核 ID / Physical core ID (shared by SMT siblings)
+    unsigned int clusterId = 0;       // 所属 Cluster / CCD（L3 共享域 ID）/ L3 cache domain (CCD/Cluster) ID
+    unsigned int numaNode = 0;        // 所属 NUMA 节点 ID / NUMA node ID
 };
 
 namespace detail {
+
+inline thread_local int gBoundCpuIndex = -1;
 
 inline bool readTextFile(const std::string& path, std::string& output) {
     std::ifstream file(path.c_str(), std::ios::in);
@@ -141,43 +146,63 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
     for (unsigned int i = 0; i < logicalCount; ++i) {
         infos[i].index = i;
         infos[i].type = CPUCoreType::Unknown;
+        infos[i].physicalCoreId = i;
+        infos[i].clusterId = 0;
+        infos[i].numaNode = 0;
     }
 
-    DWORD bufferSize = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &bufferSize);
-    if (bufferSize == 0) {
-        return infos;
-    }
+    auto queryRelation = [&](LOGICAL_PROCESSOR_RELATIONSHIP rel, auto&& visitor) {
+        DWORD bufferSize = 0;
+        GetLogicalProcessorInformationEx(rel, NULL, &bufferSize);
+        if (bufferSize == 0) return;
+        std::vector<unsigned char> buffer(bufferSize);
+        auto* ptr = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+        if (!GetLogicalProcessorInformationEx(rel, ptr, &bufferSize)) return;
+        DWORD processed = 0;
+        while (processed < bufferSize) {
+            auto* cur = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + processed);
+            visitor(*cur);
+            processed += cur->Size;
+        }
+    };
 
-    std::vector<unsigned char> buffer(bufferSize);
-    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX processorInfo =
-        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(&buffer[0]);
+    unsigned int nextPhysicalId = 0;
+    queryRelation(RelationProcessorCore, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& cur) {
+        if (cur.Relationship != RelationProcessorCore) return;
+        const bool hasSMT = (cur.Processor.Flags & LTP_PC_SMT) != 0;
+        const DWORD_PTR mask = cur.Processor.GroupMask[0].Mask;
+        bool firstLogical = true;
+        const unsigned int physId = nextPhysicalId++;
+        for (unsigned int bit = 0; bit < sizeof(DWORD_PTR) * 8 && bit < logicalCount; ++bit) {
+            if ((mask & (static_cast<DWORD_PTR>(1) << bit)) == 0) continue;
+            infos[bit].physicalCoreId = physId;
+            infos[bit].type = (hasSMT && !firstLogical) ? CPUCoreType::HyperThread : CPUCoreType::Unknown;
+            firstLogical = false;
+        }
+    });
 
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, processorInfo, &bufferSize)) {
-        return infos;
-    }
-
-    unsigned int processed = 0;
-    while (processed < bufferSize) {
-        PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX current =
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(&buffer[processed]);
-
-        if (current->Relationship == RelationProcessorCore) {
-            const bool hasSMT = (current->Processor.Flags & LTP_PC_SMT) != 0;
-            DWORD_PTR mask = current->Processor.GroupMask[0].Mask;
-            bool firstLogical = true;
-
-            for (unsigned int bit = 0; bit < sizeof(DWORD_PTR) * 8 && bit < logicalCount; ++bit) {
-                if ((mask & (static_cast<DWORD_PTR>(1) << bit)) == 0) {
-                    continue;
-                }
-                infos[bit].type = (hasSMT && !firstLogical) ? CPUCoreType::HyperThread : CPUCoreType::Unknown;
-                firstLogical = false;
+    unsigned int nextClusterId = 0;
+    queryRelation(RelationCache, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& cur) {
+        if (cur.Relationship != RelationCache || cur.Cache.Level != 3) return;
+        const DWORD_PTR mask = cur.Cache.GroupMask.Mask;
+        const unsigned int cid = nextClusterId++;
+        for (unsigned int bit = 0; bit < sizeof(DWORD_PTR) * 8 && bit < logicalCount; ++bit) {
+            if ((mask & (static_cast<DWORD_PTR>(1) << bit)) != 0) {
+                infos[bit].clusterId = cid;
             }
         }
+    });
 
-        processed += current->Size;
-    }
+    queryRelation(RelationNumaNode, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& cur) {
+        if (cur.Relationship != RelationNumaNode) return;
+        const DWORD_PTR mask = cur.NumaNode.GroupMask.Mask;
+        const unsigned int nodeId = static_cast<unsigned int>(cur.NumaNode.NodeNumber);
+        for (unsigned int bit = 0; bit < sizeof(DWORD_PTR) * 8 && bit < logicalCount; ++bit) {
+            if ((mask & (static_cast<DWORD_PTR>(1) << bit)) != 0) {
+                infos[bit].numaNode = nodeId;
+            }
+        }
+    });
 
 #elif defined(__linux__)
     unsigned int logicalCount = static_cast<unsigned int>(std::thread::hardware_concurrency());
@@ -189,17 +214,22 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
     infos.resize(logicalCount);
     std::vector<unsigned int> maxFreq(logicalCount, 0);
     std::vector<bool> primaryThread(logicalCount, true);
+    std::vector<unsigned int> rawClusterIds(logicalCount, 0);
 
     for (unsigned int cpu = 0; cpu < logicalCount; ++cpu) {
         infos[cpu].index = cpu;
         infos[cpu].type = CPUCoreType::Unknown;
+        infos[cpu].physicalCoreId = cpu;
+        infos[cpu].clusterId = 0;
+        infos[cpu].numaNode = 0;
 
-        std::string siblingsPath = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list";
+        const std::string cpuBase = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
         std::string siblingsText;
-        if (readTextFile(siblingsPath, siblingsText)) {
+        if (readTextFile(cpuBase + "/topology/thread_siblings_list", siblingsText)) {
             std::vector<unsigned int> siblings = parseCPUIndexList(siblingsText);
             if (!siblings.empty()) {
                 const unsigned int leader = *std::min_element(siblings.begin(), siblings.end());
+                infos[cpu].physicalCoreId = leader;
                 if (cpu != leader) {
                     primaryThread[cpu] = false;
                     infos[cpu].type = CPUCoreType::HyperThread;
@@ -207,10 +237,48 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
             }
         }
 
-        std::string freqPath1 = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/cpuinfo_max_freq";
-        std::string freqPath2 = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/scaling_max_freq";
-        if (!readUnsignedIntFile(freqPath1, maxFreq[cpu])) {
-            readUnsignedIntFile(freqPath2, maxFreq[cpu]);
+        // L3 shared cache domain ID maps 1:1 to AMD Zen CCDs and ARM/Intel LLC clusters.
+        unsigned int rawCluster = 0;
+        if (readUnsignedIntFile(cpuBase + "/cache/index3/id", rawCluster) ||
+            readUnsignedIntFile(cpuBase + "/topology/cluster_id", rawCluster) ||
+            readUnsignedIntFile(cpuBase + "/topology/die_id", rawCluster) ||
+            readUnsignedIntFile(cpuBase + "/topology/physical_package_id", rawCluster)) {
+            rawClusterIds[cpu] = rawCluster;
+        }
+
+        if (!readUnsignedIntFile(cpuBase + "/cpufreq/cpuinfo_max_freq", maxFreq[cpu])) {
+            readUnsignedIntFile(cpuBase + "/cpufreq/scaling_max_freq", maxFreq[cpu]);
+        }
+    }
+
+    // Normalize cluster IDs into dense 0..N-1 range.
+    std::map<unsigned int, unsigned int> clusterRemap;
+    for (unsigned int cpu = 0; cpu < logicalCount; ++cpu) {
+        const unsigned int raw = rawClusterIds[cpu];
+        auto it = clusterRemap.find(raw);
+        if (it == clusterRemap.end()) {
+            const unsigned int nextId = static_cast<unsigned int>(clusterRemap.size());
+            clusterRemap[raw] = nextId;
+            infos[cpu].clusterId = nextId;
+        } else {
+            infos[cpu].clusterId = it->second;
+        }
+    }
+
+    // Populate NUMA node IDs from /sys/devices/system/node/online.
+    std::string onlineNodesText;
+    if (readTextFile("/sys/devices/system/node/online", onlineNodesText)) {
+        const auto nodes = parseCPUIndexList(onlineNodesText);
+        for (unsigned int nodeId : nodes) {
+            std::string nodeCpuText;
+            if (readTextFile("/sys/devices/system/node/node" + std::to_string(nodeId) + "/cpulist", nodeCpuText)) {
+                const auto nodeCpus = parseCPUIndexList(nodeCpuText);
+                for (unsigned int cpu : nodeCpus) {
+                    if (cpu < logicalCount) {
+                        infos[cpu].numaNode = nodeId;
+                    }
+                }
+            }
         }
     }
 
@@ -250,6 +318,9 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
     for (unsigned int i = 0; i < logicalCount; ++i) {
         infos[i].index = i;
         infos[i].type = CPUCoreType::Unknown;
+        infos[i].physicalCoreId = i;
+        infos[i].clusterId = 0;
+        infos[i].numaNode = 0;
     }
 
     unsigned int perfLevelCount = 0;
@@ -268,6 +339,7 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
             CPUCoreType type = classifyTierByRank(level, perfLevelCount);
             for (unsigned int i = 0; i < levelCPUs && offset < logicalCount; ++i, ++offset) {
                 infos[offset].type = type;
+                infos[offset].clusterId = level;
             }
         }
     } else {
@@ -275,6 +347,7 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
         if (sysctlUnsignedInt("hw.physicalcpu", physicalCount) && physicalCount > 0 && logicalCount > physicalCount) {
             for (unsigned int i = physicalCount; i < logicalCount; ++i) {
                 infos[i].type = CPUCoreType::HyperThread;
+                infos[i].physicalCoreId = i % physicalCount;
             }
         }
     }
@@ -288,6 +361,9 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
     for (unsigned int i = 0; i < logicalCount; ++i) {
         infos[i].index = i;
         infos[i].type = CPUCoreType::Unknown;
+        infos[i].physicalCoreId = i;
+        infos[i].clusterId = 0;
+        infos[i].numaNode = 0;
     }
 #endif
 
@@ -364,6 +440,7 @@ inline bool bindThreadToCPU(std::thread &t, unsigned int cpuIndex) {
 
 // 将当前线程绑定到某个CPU核心 / Bind the current thread to a specific CPU core
 inline bool bindCurrentThreadToCPU(unsigned int cpuIndex) {
+    detail::gBoundCpuIndex = static_cast<int>(cpuIndex);
 #ifdef _WIN32
     if (cpuIndex >= sizeof(DWORD_PTR) * 8) return false;
     DWORD_PTR mask = static_cast<DWORD_PTR>(1) << cpuIndex;
@@ -385,6 +462,18 @@ inline bool bindCurrentThreadToCPU(unsigned int cpuIndex) {
 #else
     (void)cpuIndex;
     return false;
+#endif
+}
+
+inline int getCurrentCPUIndex() noexcept {
+#if defined(__linux__)
+    const int cpu = ::sched_getcpu();
+    if (cpu >= 0) return cpu;
+    return detail::gBoundCpuIndex;
+#elif defined(_WIN32)
+    return static_cast<int>(::GetCurrentProcessorNumber());
+#else
+    return detail::gBoundCpuIndex;
 #endif
 }
 
@@ -416,6 +505,54 @@ inline const CPUCoreInfo* getCPUCoreInfo(unsigned int cpuIndex) {
         return nullptr;
     }
     return &infos[cpuIndex];
+}
+
+// 获取指定逻辑核心所属的 Cluster / CCD（L3 共享域 ID）
+inline unsigned int getCPUClusterId(unsigned int cpuIndex) {
+    const auto* info = getCPUCoreInfo(cpuIndex);
+    return info ? info->clusterId : 0u;
+}
+
+// 获取指定逻辑核心所属的 NUMA 节点 ID
+inline unsigned int getCPUNumaNode(unsigned int cpuIndex) {
+    const auto* info = getCPUCoreInfo(cpuIndex);
+    return info ? info->numaNode : 0u;
+}
+
+// 获取当前主机 Cluster / CCD 总数
+inline unsigned int getCPUClusterCount() {
+    static const unsigned int count = []() -> unsigned int {
+        const auto& infos = getCPUCoreInfos();
+        unsigned int maxId = 0;
+        for (const auto& info : infos) {
+            if (info.clusterId > maxId) maxId = info.clusterId;
+        }
+        return infos.empty() ? 1u : (maxId + 1u);
+    }();
+    return count;
+}
+
+// 获取指定 Cluster / CCD 内的全部逻辑核心 ID
+inline std::vector<unsigned int> getCPUIdsInCluster(unsigned int clusterId) {
+    std::vector<unsigned int> result;
+    for (const auto& info : getCPUCoreInfos()) {
+        if (info.clusterId == clusterId) {
+            result.push_back(info.index);
+        }
+    }
+    return result;
+}
+
+// 获取当前线程所在核心的 Cluster / CCD ID（未绑核且平台不支持时返回 0）
+inline unsigned int getCurrentCPUClusterId() {
+    const int cpu = getCurrentCPUIndex();
+    return cpu >= 0 ? getCPUClusterId(static_cast<unsigned int>(cpu)) : 0u;
+}
+
+// 获取当前线程所在核心的 NUMA 节点 ID（未绑核且平台不支持时返回 0）
+inline unsigned int getCurrentCPUNumaNode() {
+    const int cpu = getCurrentCPUIndex();
+    return cpu >= 0 ? getCPUNumaNode(static_cast<unsigned int>(cpu)) : 0u;
 }
 
 } // namespace multi_platforms

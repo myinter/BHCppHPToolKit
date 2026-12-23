@@ -184,11 +184,29 @@ public:
     };
 
     using ByteBlock = Block<uint8_t>;
+    using NumaPolicy = multi_platforms::NumaPolicy;
 
     enum class HugePageSize : int { MiB2 = 21, GiB1 = 30 };
 
     static constexpr bool supportsHugePages() noexcept {
         return block_pool_detail::hasHugeTLB;
+    }
+
+    static constexpr bool supportsNuma() noexcept {
+        return multi_platforms::supports_numa();
+    }
+
+    static std::uint32_t numaNodeCount() noexcept {
+        return multi_platforms::numa_node_count();
+    }
+
+    // Automatically enables NumaPolicy::Preferred on multi-NUMA servers, Off on single-node/UMA hosts.
+    static NumaPolicy defaultNumaPolicy() noexcept {
+        return multi_platforms::default_numa_policy();
+    }
+
+    static void configureGlobalNumaPolicy(NumaPolicy policy) noexcept {
+        global().setNumaPolicy(policy);
     }
 
     // Enable once during startup, before the pool's first allocation.
@@ -200,11 +218,13 @@ public:
         if (!supportsHugePages()) return false;
         static SmartLock configureLock;
         SmartLock::Guard guard(configureLock);
-        if (hugeArena_.load(std::memory_order_relaxed))
+        if (hugeArenaSet_.load(std::memory_order_relaxed))
             throw std::logic_error("BlockMemPool HugeTLB is already enabled");
-        static auto* const arena = new block_pool_detail::HugePageArena(
+        static auto* const arenaSet = new block_pool_detail::NumaHugePageArenaSet(
             static_cast<int>(size));
-        hugeArena_.store(arena, std::memory_order_release);
+        // Eagerly probe node 0 mapping so configuration errors surface at startup.
+        (void)arenaSet->arenaFor(0, defaultNumaPolicy());
+        hugeArenaSet_.store(arenaSet, std::memory_order_release);
         return true;
     }
 
@@ -290,6 +310,15 @@ public:
         return normalized;
     }
 
+    NumaPolicy numaPolicy() const noexcept {
+        return static_cast<NumaPolicy>(numaPolicy_.load(std::memory_order_relaxed));
+    }
+
+    void setNumaPolicy(NumaPolicy policy) noexcept {
+        const NumaPolicy effective = supportsNuma() ? policy : NumaPolicy::Off;
+        numaPolicy_.store(static_cast<std::uint8_t>(effective), std::memory_order_release);
+    }
+
     BlockMemPool(const BlockMemPool&) = delete;
     BlockMemPool& operator=(const BlockMemPool&) = delete;
     BlockMemPool(BlockMemPool&&) = delete;
@@ -306,7 +335,11 @@ public:
         const auto index = sizeClass(std::max(requestedBytes, _minBlockSize));
         if (!synchronized_) return allocateLocal(index, requestedBytes, zeroInitialize);
         const std::size_t mask = _shardMask.load(std::memory_order_relaxed);
-        const std::size_t shard = tlsShard() & mask;
+        const NumaPolicy policy = numaPolicy();
+        const std::uint32_t node = (policy != NumaPolicy::Off && multi_platforms::has_multiple_numa_nodes())
+            ? multi_platforms::current_numa_node()
+            : 0u;
+        const std::size_t shard = selectShardForNode(mask, node, policy);
         const std::size_t slot = bucketSlot(index, shard);
         if (auto* bucket = _bucketPtrs[slot].load(std::memory_order_acquire)) {
             return allocateFromBucket(*bucket, requestedBytes, zeroInitialize);
@@ -322,7 +355,7 @@ public:
                     if (_buckets[bucketSlot(index, s)]) { seen = true; break; }
                 }
                 bucket = std::make_unique<Bucket>(
-                    bucketSize, policy_.maxIdleSegments, policy_.autoReclaimOnRelease);
+                    bucketSize, policy_.maxIdleSegments, policy_.autoReclaimOnRelease, node);
                 if (shard + 1 > _highWaterShards) _highWaterShards = shard + 1;
                 if (!seen) _bucketOrder[_bucketCount++] = bucketSize;
                 _bucketPtrs[slot].store(bucket.get(), std::memory_order_release);
@@ -634,14 +667,39 @@ private:
 
     static constexpr std::uint32_t noSlot = std::numeric_limits<std::uint32_t>::max();
 
+    struct NumaPageBuffer {
+        uint8_t* ptr = nullptr;
+        std::size_t bytes = 0;
+        NumaPageBuffer() = default;
+        NumaPageBuffer(uint8_t* p, std::size_t b) noexcept : ptr(p), bytes(b) {}
+        ~NumaPageBuffer() {
+            if (ptr && bytes > 0) multi_platforms::numa_free_pages(ptr, bytes);
+        }
+        NumaPageBuffer(NumaPageBuffer&& o) noexcept
+            : ptr(std::exchange(o.ptr, nullptr)), bytes(std::exchange(o.bytes, 0)) {}
+        NumaPageBuffer& operator=(NumaPageBuffer&& o) noexcept {
+            if (this != &o) {
+                if (ptr && bytes > 0) multi_platforms::numa_free_pages(ptr, bytes);
+                ptr = std::exchange(o.ptr, nullptr);
+                bytes = std::exchange(o.bytes, 0);
+            }
+            return *this;
+        }
+        NumaPageBuffer(const NumaPageBuffer&) = delete;
+        NumaPageBuffer& operator=(const NumaPageBuffer&) = delete;
+    };
+
     struct Segment {
         Segment(std::size_t slotSize,
                 std::size_t slotCount,
                 std::size_t storageBytes, bool synchronized,
-                block_pool_detail::HugePageArena* arena)
+                block_pool_detail::HugePageArena* arena,
+                std::uint32_t numaNode,
+                NumaPolicy numaPolicy)
             : extent(arena ? arena->allocate(storageBytes) : block_pool_detail::HugePageExtent{}),
-              heapData(arena ? nullptr : new uint8_t[storageBytes]),
-              data(arena ? extent.data() : heapData.get()),
+              numaData(allocateNumaOrEmpty(arena, storageBytes, numaNode, numaPolicy)),
+              heapData((arena || numaData.ptr) ? nullptr : new uint8_t[storageBytes]),
+              data(arena ? extent.data() : (numaData.ptr ? numaData.ptr : heapData.get())),
               refCounts(synchronized ? new std::atomic<uint32_t>[slotCount] : nullptr),
               localRefs(synchronized ? nullptr : new uint32_t[slotCount]),
               bitmap(synchronized ? new std::atomic<uint64_t>[(slotCount + 63) / 64] : nullptr),
@@ -657,7 +715,18 @@ private:
             }
         }
 
+        static NumaPageBuffer allocateNumaOrEmpty(block_pool_detail::HugePageArena* arena,
+                                                  std::size_t storageBytes,
+                                                  std::uint32_t numaNode,
+                                                  NumaPolicy numaPolicy) noexcept {
+            if (arena || numaPolicy == NumaPolicy::Off) return {};
+            auto* mapped = static_cast<uint8_t*>(
+                multi_platforms::numa_alloc_pages(storageBytes, numaNode, numaPolicy));
+            return mapped ? NumaPageBuffer(mapped, storageBytes) : NumaPageBuffer{};
+        }
+
         block_pool_detail::HugePageExtent extent;
+        NumaPageBuffer numaData;
         std::unique_ptr<uint8_t[]> heapData;
         uint8_t* const data;
         std::unique_ptr<std::atomic<uint32_t>[]> refCounts;
@@ -684,8 +753,10 @@ private:
     struct alignas(64) Bucket {
         explicit Bucket(std::size_t size,
                         std::uint32_t maxIdle = 32,
-                        bool autoReclaim = true)
+                        bool autoReclaim = true,
+                        std::uint32_t node = 0)
             : blockSize(size),
+              numaNode(node),
               maxIdleSegments(maxIdle),
               autoReclaimOnRelease(autoReclaim) {}
 
@@ -701,6 +772,7 @@ private:
         std::uint32_t segmentCount = 0;
         std::uint32_t emptyCount = 0;
         std::uint32_t reclaimedSegments = 0;
+        std::uint32_t numaNode = 0;
         std::atomic<std::uint32_t> maxIdleSegments{32};
         std::atomic<bool> autoReclaimOnRelease{true};
     };
@@ -782,17 +854,39 @@ private:
         return sizeIdx * _shardCapacity + shard;
     }
 
+    static std::size_t selectShardForNode(std::size_t mask,
+                                          std::uint32_t node,
+                                          NumaPolicy policy) noexcept {
+        if (policy == NumaPolicy::Off || !multi_platforms::has_multiple_numa_nodes()) {
+            return tlsShard() & mask;
+        }
+        const std::size_t totalShards = mask + 1;
+        const std::size_t nodes = multi_platforms::numa_node_count();
+        if (nodes <= 1 || totalShards < nodes) {
+            return tlsShard() & mask;
+        }
+        const std::size_t perNode = totalShards / nodes;
+        const std::size_t nodeIdx = static_cast<std::size_t>(node) % nodes;
+        return nodeIdx * perNode + (tlsShard() % perNode);
+    }
+
     ByteBlock allocateLocal(unsigned index, std::size_t bytes, bool zeroInitialize) {
         auto& bucket = _buckets[bucketSlot(index, 0)];
         if (!bucket) {
             const auto size = std::size_t{1} << index;
+            const std::uint32_t node = (numaPolicy() != NumaPolicy::Off)
+                ? multi_platforms::current_numa_node()
+                : 0u;
             bucket = std::make_unique<Bucket>(
-                size, policy_.maxIdleSegments, policy_.autoReclaimOnRelease);
+                size, policy_.maxIdleSegments, policy_.autoReclaimOnRelease, node);
             if (_highWaterShards == 0) _highWaterShards = 1;
             _bucketOrder[_bucketCount++] = size;
         }
         if (!bucket->available) {
-            auto* segment = createSegment(bucket->blockSize);
+            const std::uint32_t node = (numaPolicy() != NumaPolicy::Off)
+                ? multi_platforms::current_numa_node()
+                : bucket->numaNode;
+            auto* segment = createSegment(bucket->blockSize, node);
             segment->bucket = bucket.get();
             segment->next = bucket->head;
             bucket->head = segment;
@@ -845,7 +939,7 @@ private:
         }
     }
 
-    Segment* createSegment(std::size_t blockSize) const {
+    Segment* createSegment(std::size_t blockSize, std::uint32_t numaNode) const {
         const std::size_t minimumBytes = blockSize > _maxPreallocatedBlockSize
             ? blockSize
             : blockSize * (_pageSize / std::min(blockSize, _pageSize));
@@ -857,8 +951,11 @@ private:
         if (desiredBytes > maxBytes - padding) throw std::bad_alloc();
         const auto storageBytes = desiredBytes + padding;
         const std::size_t slotCount = std::max<std::size_t>(1, storageBytes / blockSize);
+        const NumaPolicy policy = numaPolicy();
+        auto* arenaSet = hugeArenaSet_.load(std::memory_order_acquire);
+        auto* arena = arenaSet ? arenaSet->arenaFor(numaNode, policy) : nullptr;
         return new Segment(blockSize, slotCount, slotCount * blockSize, synchronized_,
-                           hugeArena_.load(std::memory_order_acquire));
+                           arena, numaNode, policy);
     }
 
     ByteBlock allocateFromBucket(Bucket& bucket, std::size_t bytes, bool zeroInitialize) {
@@ -873,7 +970,7 @@ private:
             CatalogGuard write(bucket.lock, true, synchronized_);
             segment = findSlot(bucket, slot);
             if (!segment) {
-                segment = createSegment(bucket.blockSize);
+                segment = createSegment(bucket.blockSize, bucket.numaNode);
                 segment->bucket = &bucket;
                 segment->next = bucket.head;
                 bucket.head = segment;
@@ -1039,7 +1136,10 @@ private:
     const std::size_t _maxPreallocatedBlockSize;
     const std::size_t _pagesPerSegment;
     const bool synchronized_;
-    inline static std::atomic<block_pool_detail::HugePageArena*> hugeArena_{nullptr};
+    std::atomic<std::uint8_t> numaPolicy_{
+        static_cast<std::uint8_t>(multi_platforms::default_numa_policy())
+    };
+    inline static std::atomic<block_pool_detail::NumaHugePageArenaSet*> hugeArenaSet_{nullptr};
 
     mutable RWSmartLock _bucketMapLock;
     PoolReclaimPolicy policy_;

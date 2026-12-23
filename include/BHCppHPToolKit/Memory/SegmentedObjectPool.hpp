@@ -56,6 +56,7 @@ struct SegmentedObjectPoolConfig {
     std::size_t minPagesPerSegment = 0;
     double growth = 1.0;
     std::size_t shardCount = 0;
+    multi_platforms::NumaPolicy numaPolicy = multi_platforms::default_numa_policy();
 };
 
 // Specialize per type T to customize huge-page allocation and default pool scope at compile time.
@@ -100,7 +101,15 @@ inline std::atomic<std::size_t>& globalDefaultShardMask() noexcept {
     return mask;
 }
 
-inline block_pool_detail::HugePageArena* sharedHugePageArena(SegmentedObjectPoolHugePageSize size) {
+inline std::atomic<std::uint8_t>& globalDefaultNumaPolicy() noexcept {
+    static std::atomic<std::uint8_t> policy{
+        static_cast<std::uint8_t>(multi_platforms::default_numa_policy())
+    };
+    return policy;
+}
+
+inline block_pool_detail::NumaHugePageArenaSet* sharedHugePageArenaSet(
+    SegmentedObjectPoolHugePageSize size) {
     if (size != SegmentedObjectPoolHugePageSize::MiB2 &&
         size != SegmentedObjectPoolHugePageSize::GiB1) {
         throw std::invalid_argument("unsupported SegmentedObjectPool huge page size");
@@ -109,16 +118,32 @@ inline block_pool_detail::HugePageArena* sharedHugePageArena(SegmentedObjectPool
         return nullptr;
     }
     if (size == SegmentedObjectPoolHugePageSize::MiB2) {
-        static auto* const arena2m = new block_pool_detail::HugePageArena(
+        static auto* const arena2m = new block_pool_detail::NumaHugePageArenaSet(
             static_cast<int>(SegmentedObjectPoolHugePageSize::MiB2));
+        (void)arena2m->arenaFor(0, multi_platforms::default_numa_policy());
         return arena2m;
     }
-    static auto* const arena1g = new block_pool_detail::HugePageArena(
+    static auto* const arena1g = new block_pool_detail::NumaHugePageArenaSet(
         static_cast<int>(SegmentedObjectPoolHugePageSize::GiB1));
+    (void)arena1g->arenaFor(0, multi_platforms::default_numa_policy());
     return arena1g;
 }
 
 } // namespace segmented_pool_detail
+
+inline void configureSegmentedObjectPoolGlobalNumaPolicy(
+    multi_platforms::NumaPolicy policy) noexcept {
+    const auto effective = multi_platforms::supports_numa()
+        ? policy
+        : multi_platforms::NumaPolicy::Off;
+    segmented_pool_detail::globalDefaultNumaPolicy().store(
+        static_cast<std::uint8_t>(effective), std::memory_order_release);
+}
+
+inline multi_platforms::NumaPolicy segmentedObjectPoolGlobalNumaPolicy() noexcept {
+    return static_cast<multi_platforms::NumaPolicy>(
+        segmented_pool_detail::globalDefaultNumaPolicy().load(std::memory_order_relaxed));
+}
 
 inline std::size_t configureSegmentedObjectPoolGlobalShards(std::size_t threadCount) noexcept {
     const std::size_t normalized = threadCount == 0
@@ -157,10 +182,11 @@ class SegmentedObjectPool {
         std::uint32_t usedCount = 0;                  // 本段存活对象数 / Live objects in segment
         bool inAvailList = false;
         bool inEmptyList = false;
+        bool numaMapped = false;
 
         Segment() = default;
-        Segment(unsigned char* heap, std::uint32_t cap, std::size_t bytes) noexcept
-            : heap_data(heap), data(heap), storageBytes(bytes), capacity(cap) {}
+        Segment(unsigned char* heap, std::uint32_t cap, std::size_t bytes, bool numa = false) noexcept
+            : heap_data(heap), data(heap), storageBytes(bytes), capacity(cap), numaMapped(numa) {}
         Segment(block_pool_detail::HugePageExtent ext, std::uint32_t cap, std::size_t bytes) noexcept
             : extent(std::move(ext)), heap_data(nullptr), data(extent.data()), storageBytes(bytes), capacity(cap) {}
         Segment(const Segment&) = delete;
@@ -212,9 +238,18 @@ public:
     using HugePageSize = SegmentedObjectPoolHugePageSize;
     using Scope = SegmentedObjectPoolScope;
     using Config = SegmentedObjectPoolConfig;
+    using NumaPolicy = multi_platforms::NumaPolicy;
 
     static constexpr std::size_t kDefaultShards = segmented_pool_detail::kDefaultShards;
     static constexpr std::size_t kMaxShards = segmented_pool_detail::kMaxShards;
+
+    static constexpr bool supportsNuma() noexcept {
+        return multi_platforms::supports_numa();
+    }
+
+    static std::uint32_t numaNodeCount() noexcept {
+        return multi_platforms::numa_node_count();
+    }
 
     static std::size_t recommendedShardCount(std::size_t threadCount = 0) noexcept {
         return segmented_pool_detail::recommendedShardCount(threadCount);
@@ -236,6 +271,15 @@ public:
         }
     }
 
+    static NumaPolicy traitNumaPolicy() noexcept {
+        if constexpr (requires { SegmentedObjectPoolTraits<T>::numa_policy; }) {
+            const NumaPolicy p = SegmentedObjectPoolTraits<T>::numa_policy;
+            return supportsNuma() ? p : NumaPolicy::Off;
+        } else {
+            return segmentedObjectPoolGlobalNumaPolicy();
+        }
+    }
+
     static Config defaultConfig() noexcept {
         Config cfg;
         cfg.useHugePages = SegmentedObjectPoolTraits<T>::use_huge_pages;
@@ -247,10 +291,11 @@ public:
         cfg.shardCount = rawShards > 0
             ? segmented_pool_detail::normalizeShardCount(rawShards)
             : 0;
+        cfg.numaPolicy = traitNumaPolicy();
         return cfg;
     }
 
-    // Configure per-type defaults (huge pages, huge page size, shard count, and Global/ThreadLocal scope).
+    // Configure per-type defaults (huge pages, huge page size, shard count, NUMA policy, and scope).
     // Returns true if huge pages are active (or not requested), false if huge pages were requested
     // on a platform without HugeTLB support.
     static bool configure(const Config& config) {
@@ -262,11 +307,14 @@ public:
         if (effective.shardCount > 0) {
             effective.shardCount = segmented_pool_detail::normalizeShardCount(effective.shardCount);
         }
-        block_pool_detail::HugePageArena* arena = nullptr;
+        if (!supportsNuma()) {
+            effective.numaPolicy = NumaPolicy::Off;
+        }
+        block_pool_detail::NumaHugePageArenaSet* arenaSet = nullptr;
         bool hugeOk = true;
         if (effective.useHugePages) {
-            arena = segmented_pool_detail::sharedHugePageArena(effective.hugePageSize);
-            if (!arena) {
+            arenaSet = segmented_pool_detail::sharedHugePageArenaSet(effective.hugePageSize);
+            if (!arenaSet) {
                 effective.useHugePages = false;
                 hugeOk = false;
             }
@@ -274,13 +322,24 @@ public:
         auto& state = typeConfigState();
         LockGuard g(state.lock);
         state.config = effective;
-        state.arena = arena;
+        state.arenaSet = arenaSet;
         // Also update the global singleton if it has already been constructed.
         if (auto* globalPool = globalInstancePtr().load(std::memory_order_acquire)) {
-            globalPool->applyHugePageConfig(effective.useHugePages, effective.hugePageSize, arena);
+            globalPool->applyHugePageConfig(effective.useHugePages, effective.hugePageSize, arenaSet);
             globalPool->applyShardCountConfig(effective.shardCount);
+            globalPool->setNumaPolicy(effective.numaPolicy);
         }
         return hugeOk;
+    }
+
+    static void setDefaultNumaPolicy(NumaPolicy policy) {
+        auto cfg = currentConfig();
+        cfg.numaPolicy = supportsNuma() ? policy : NumaPolicy::Off;
+        (void)configure(cfg);
+    }
+
+    static NumaPolicy defaultNumaPolicy() noexcept {
+        return currentConfig().numaPolicy;
     }
 
     // Configure shard count specifically for type T (0 restores following the global default).
@@ -358,11 +417,13 @@ public:
                   : 0)),
           pages_per_segment_base_(compute_min_pages(config.minPagesPerSegment)),
           growth_factor_(static_cast<float>(config.growth > 1.0 ? config.growth : 1.0)),
-          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)) {
+          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)),
+          numa_policy_(static_cast<std::uint8_t>(
+              supportsNuma() ? config.numaPolicy : NumaPolicy::Off)) {
         if (config.useHugePages) {
-            auto* arena = segmented_pool_detail::sharedHugePageArena(config.hugePageSize);
-            if (arena) {
-                huge_arena_.store(arena, std::memory_order_release);
+            auto* arenaSet = segmented_pool_detail::sharedHugePageArenaSet(config.hugePageSize);
+            if (arenaSet) {
+                huge_arena_set_.store(arenaSet, std::memory_order_release);
             }
         }
     }
@@ -377,12 +438,13 @@ public:
                   : 0)),
           pages_per_segment_base_(compute_min_pages(min_pages_per_segment)),
           growth_factor_(static_cast<float>(growth > 1.0 ? growth : 1.0)),
-          huge_page_size_(static_cast<std::uint8_t>(SegmentedObjectPoolTraits<T>::huge_page_size)) {
+          huge_page_size_(static_cast<std::uint8_t>(SegmentedObjectPoolTraits<T>::huge_page_size)),
+          numa_policy_(static_cast<std::uint8_t>(traitNumaPolicy())) {
         if constexpr (SegmentedObjectPoolTraits<T>::use_huge_pages) {
-            auto* arena = segmented_pool_detail::sharedHugePageArena(
+            auto* arenaSet = segmented_pool_detail::sharedHugePageArenaSet(
                 SegmentedObjectPoolTraits<T>::huge_page_size);
-            if (arena) {
-                huge_arena_.store(arena, std::memory_order_release);
+            if (arenaSet) {
+                huge_arena_set_.store(arenaSet, std::memory_order_release);
             }
         }
     }
@@ -411,18 +473,27 @@ public:
         return normalized;
     }
 
+    NumaPolicy numaPolicy() const noexcept {
+        return static_cast<NumaPolicy>(numa_policy_.load(std::memory_order_relaxed));
+    }
+
+    void setNumaPolicy(NumaPolicy policy) noexcept {
+        const NumaPolicy effective = supportsNuma() ? policy : NumaPolicy::Off;
+        numa_policy_.store(static_cast<std::uint8_t>(effective), std::memory_order_release);
+    }
+
     bool setHugePages(bool enabled, HugePageSize size = HugePageSize::MiB2) {
-        block_pool_detail::HugePageArena* arena = nullptr;
+        block_pool_detail::NumaHugePageArenaSet* arenaSet = nullptr;
         if (enabled) {
-            arena = segmented_pool_detail::sharedHugePageArena(size);
-            if (!arena) return false;
+            arenaSet = segmented_pool_detail::sharedHugePageArenaSet(size);
+            if (!arenaSet) return false;
         }
-        applyHugePageConfig(enabled, size, arena);
+        applyHugePageConfig(enabled, size, arenaSet);
         return true;
     }
 
     bool usingHugePages() const noexcept {
-        return huge_arena_.load(std::memory_order_acquire) != nullptr;
+        return huge_arena_set_.load(std::memory_order_acquire) != nullptr;
     }
 
     HugePageSize hugePageSize() const noexcept {
@@ -727,17 +798,21 @@ private:
         : shardCtrl_(nullptr),
           pages_per_segment_base_(compute_min_pages(config.minPagesPerSegment)),
           growth_factor_(static_cast<float>(config.growth > 1.0 ? config.growth : 1.0)),
-          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)) {
+          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)),
+          numa_policy_(static_cast<std::uint8_t>(
+              supportsNuma() ? config.numaPolicy : NumaPolicy::Off)) {
         if (config.useHugePages) {
-            auto* arena = segmented_pool_detail::sharedHugePageArena(config.hugePageSize);
-            if (arena) {
-                huge_arena_.store(arena, std::memory_order_release);
+            auto* arenaSet = segmented_pool_detail::sharedHugePageArenaSet(config.hugePageSize);
+            if (arenaSet) {
+                huge_arena_set_.store(arenaSet, std::memory_order_release);
             }
         }
     }
 
     // Hot fields packed into the first 64B cache line.
     struct alignas(64) Shard {
+        explicit Shard(std::uint16_t node = 0) noexcept : numaNode(node) {}
+
         SpinLock lock;
         std::atomic<std::uint32_t> segmentCount{0};
         Segment* availHead = nullptr;
@@ -749,6 +824,7 @@ private:
         std::uint64_t reclaimedBytes = 0;
         std::uint32_t nextPagesHint = 0;
         std::uint32_t reclaimedSegments = 0;
+        std::uint16_t numaNode = 0;
     };
 
     struct ShardControl {
@@ -835,28 +911,36 @@ private:
         return cache;
     }
 
-    // Contention-driven lazy shard acquisition:
-    // 1. Try-lock this thread's sticky preferred shard (zero scanning on uncontended hot path).
-    // 2. On contention, probe other active shards with try_lock and migrate sticky affinity.
-    // 3. Only when all active shards are busy (or none exist yet) and active < limit, lazily
-    //    materialize a new Shard.
-    // 4. Once at limit and all shards are busy, block on the preferred shard.
+    // Contention-driven lazy shard acquisition (NUMA-affinity aware on multi-NUMA hosts):
+    // 1. Try-lock this thread's sticky preferred shard (must match local NUMA node when NUMA is active).
+    // 2. On contention, probe other active shards (matching local NUMA node when NUMA is active)
+    //    with try_lock and migrate sticky affinity.
+    // 3. Only when all matching active shards are busy (or none exist yet) and active < limit,
+    //    lazily materialize a new Shard bound to the current core's NUMA node.
+    // 4. Once at limit and all matching shards are busy, block on a matching shard (or fallback).
     LockedShard acquireShardForAlloc() {
         auto& ctrl = *shardCtrl_;
         const std::size_t limit = maxShardLimit();
+        const NumaPolicy policy = numaPolicy();
+        const bool numaActive = (policy != NumaPolicy::Off) && multi_platforms::has_multiple_numa_nodes();
+        const std::uint16_t myNode = numaActive
+            ? static_cast<std::uint16_t>(multi_platforms::current_numa_node())
+            : std::uint16_t{0};
         std::size_t& preferred = tlsPreferredShard();
         std::size_t active = ctrl.activeShards.load(std::memory_order_acquire);
 
         if (active > 0) {
             const std::size_t span = std::min(active, limit);
             const std::size_t start = preferred < span ? preferred : (tlsShard() % span);
-            if (auto* s = ctrl.shards[start].load(std::memory_order_acquire); s && s->lock.try_lock()) {
+            if (auto* s = ctrl.shards[start].load(std::memory_order_acquire);
+                s && (!numaActive || s->numaNode == myNode) && s->lock.try_lock()) {
                 preferred = start;
                 return LockedShard(s, start);
             }
             for (std::size_t offset = 1; offset < span; ++offset) {
                 const std::size_t idx = (start + offset) % span;
-                if (auto* s = ctrl.shards[idx].load(std::memory_order_acquire); s && s->lock.try_lock()) {
+                if (auto* s = ctrl.shards[idx].load(std::memory_order_acquire);
+                    s && (!numaActive || s->numaNode == myNode) && s->lock.try_lock()) {
                     preferred = idx;
                     return LockedShard(s, idx);
                 }
@@ -867,7 +951,7 @@ private:
             LockGuard gg(ctrl.growLock);
             active = ctrl.activeShards.load(std::memory_order_acquire);
             if (active < limit) {
-                Shard* created = new Shard();
+                Shard* created = new Shard(myNode);
                 created->lock.lock();
                 ctrl.shards[active].store(created, std::memory_order_release);
                 ctrl.activeShards.store(
@@ -879,7 +963,20 @@ private:
 
         const std::size_t span = std::min(
             static_cast<std::size_t>(ctrl.activeShards.load(std::memory_order_acquire)), limit);
-        const std::size_t fallback = preferred < span ? preferred : (tlsShard() % span);
+        std::size_t fallback = preferred < span ? preferred : (tlsShard() % span);
+        if (numaActive) {
+            auto* cur = ctrl.shards[fallback].load(std::memory_order_acquire);
+            if (!cur || cur->numaNode != myNode) {
+                for (std::size_t offset = 0; offset < span; ++offset) {
+                    const std::size_t idx = (fallback + offset) % span;
+                    if (auto* s = ctrl.shards[idx].load(std::memory_order_acquire);
+                        s && s->numaNode == myNode) {
+                        fallback = idx;
+                        break;
+                    }
+                }
+            }
+        }
         Shard* s = ctrl.shards[fallback].load(std::memory_order_acquire);
         s->lock.lock();
         preferred = fallback;
@@ -1033,7 +1130,9 @@ private:
         if (it != sorted.end() && *it == seg) sorted.erase(it);
     }
 
-    Segment* allocateSegmentLocked(std::vector<Segment*>& sorted, std::uint32_t& nextPagesHint) {
+    Segment* allocateSegmentLocked(std::vector<Segment*>& sorted,
+                                   std::uint32_t& nextPagesHint,
+                                   std::uint32_t numaNode) {
         const std::size_t pageSize = segmented_pool_detail::osPageSize();
         const std::size_t basePages = pages_per_segment_base_;
         std::size_t nextPages = basePages;
@@ -1057,15 +1156,30 @@ private:
         }
         const std::size_t seg_bytes = nextPages * pageSize;
         const auto capacity = static_cast<std::uint32_t>(seg_bytes / kSlotSize);
+        const NumaPolicy policy = numaPolicy();
         Segment* seg = nullptr;
-        if (auto* arena = huge_arena_.load(std::memory_order_acquire);
-            arena && alignof(T) <= pageSize) {
-            auto extent = arena->allocate(seg_bytes);
-            seg = new Segment(std::move(extent), capacity, seg_bytes);
-        } else {
+        auto* arenaSet = huge_arena_set_.load(std::memory_order_acquire);
+        if (arenaSet && alignof(T) <= pageSize) {
+            if (auto* arena = arenaSet->arenaFor(numaNode, policy)) {
+                auto extent = arena->allocate(seg_bytes);
+                seg = new Segment(std::move(extent), capacity, seg_bytes);
+            }
+        }
+        if (!seg && policy != NumaPolicy::Off && alignof(T) <= pageSize) {
+            if (auto* mapped = static_cast<unsigned char*>(
+                    multi_platforms::numa_alloc_pages(seg_bytes, numaNode, policy))) {
+                try {
+                    seg = new Segment(mapped, capacity, seg_bytes, true);
+                } catch (...) {
+                    multi_platforms::numa_free_pages(mapped, seg_bytes);
+                    throw;
+                }
+            }
+        }
+        if (!seg) {
             unsigned char* raw = static_cast<unsigned char*>(allocateStorage(seg_bytes));
             try {
-                seg = new Segment(raw, capacity, seg_bytes);
+                seg = new Segment(raw, capacity, seg_bytes, false);
             } catch (...) {
                 freeStorage(raw);
                 throw;
@@ -1086,7 +1200,8 @@ private:
 
     void* takeSlotFromShard(Shard& shard) {
         if (!shard.availHead) {
-            Segment* seg = allocateSegmentLocked(shard.sortedSegments, shard.nextPagesHint);
+            Segment* seg = allocateSegmentLocked(
+                shard.sortedSegments, shard.nextPagesHint, shard.numaNode);
             shard.segmentCount.store(
                 static_cast<std::uint32_t>(shard.sortedSegments.size()),
                 std::memory_order_release);
@@ -1225,7 +1340,11 @@ private:
     static void destroySegment(Segment* seg) noexcept {
         if (!seg) return;
         if (seg->heap_data) {
-            freeStorage(seg->heap_data);
+            if (seg->numaMapped) {
+                multi_platforms::numa_free_pages(seg->heap_data, seg->storageBytes);
+            } else {
+                freeStorage(seg->heap_data);
+            }
             seg->heap_data = nullptr;
         }
         seg->data = nullptr;
@@ -1396,64 +1515,17 @@ private:
     }
 
     void add_segment_() {
-        const std::size_t pageSize = segmented_pool_detail::osPageSize();
-        const std::size_t basePages = pages_per_segment_base_;
-        std::size_t nextPages = basePages;
-        if (!sortedSegments_.empty()) {
-            if (growth_factor_ > 1.0f) {
-                if (next_pages_hint_ == 0) next_pages_hint_ = pages_per_segment_base_;
-                double target = static_cast<double>(next_pages_hint_) * static_cast<double>(growth_factor_);
-                constexpr double maxU32 = static_cast<double>(std::numeric_limits<std::uint32_t>::max());
-                std::size_t pages = target >= maxU32
-                    ? std::numeric_limits<std::uint32_t>::max()
-                    : static_cast<std::size_t>(target);
-                if (pages < next_pages_hint_) pages = next_pages_hint_;
-                if (pages < basePages) pages = basePages;
-                std::size_t rem = pages % basePages;
-                if (rem && pages <= std::numeric_limits<std::uint32_t>::max() - (basePages - rem)) {
-                    pages += (basePages - rem);
-                }
-                nextPages = pages;
-            } else {
-                nextPages = basePages;
-            }
-        }
-        if (nextPages > std::numeric_limits<std::size_t>::max() / pageSize) {
-            throw std::bad_alloc();
-        }
-        const std::size_t seg_bytes = nextPages * pageSize;
-        const auto capacity = static_cast<std::uint32_t>(seg_bytes / kSlotSize);
-        Segment* seg = nullptr;
-        if (auto* arena = huge_arena_.load(std::memory_order_acquire);
-            arena && alignof(T) <= pageSize) {
-            auto extent = arena->allocate(seg_bytes);
-            seg = new Segment(std::move(extent), capacity, seg_bytes);
-        } else {
-            unsigned char* raw = static_cast<unsigned char*>(allocateStorage(seg_bytes));
-            try {
-                seg = new Segment(raw, capacity, seg_bytes);
-            } catch (...) {
-                freeStorage(raw);
-                throw;
-            }
-        }
-        try {
-            auto pos = std::lower_bound(
-                sortedSegments_.begin(), sortedSegments_.end(), seg->data,
-                [](const Segment* s, const unsigned char* addr) { return s->data < addr; });
-            sortedSegments_.insert(pos, seg);
-        } catch (...) {
-            destroySegment(seg);
-            throw;
-        }
+        const std::uint32_t numaNode = (numaPolicy() != NumaPolicy::Off)
+            ? multi_platforms::current_numa_node()
+            : 0u;
+        Segment* seg = allocateSegmentLocked(sortedSegments_, next_pages_hint_, numaNode);
         linkAvail(*seg);
-        next_pages_hint_ = static_cast<std::uint32_t>(nextPages);
     }
 
     struct TypeConfigState {
         SpinLock lock;
         Config config = defaultConfig();
-        block_pool_detail::HugePageArena* arena = nullptr;
+        block_pool_detail::NumaHugePageArenaSet* arenaSet = nullptr;
     };
 
     static TypeConfigState& typeConfigState() {
@@ -1467,10 +1539,10 @@ private:
     }
 
     void applyHugePageConfig(bool enabled, HugePageSize size,
-                             block_pool_detail::HugePageArena* arena) noexcept {
+                             block_pool_detail::NumaHugePageArenaSet* arenaSet) noexcept {
         LockGuard g(lock_);
         huge_page_size_ = static_cast<std::uint8_t>(size);
-        huge_arena_.store(enabled ? arena : nullptr, std::memory_order_release);
+        huge_arena_set_.store(enabled ? arenaSet : nullptr, std::memory_order_release);
     }
 
 private:
@@ -1484,7 +1556,7 @@ private:
     std::uint32_t empty_count_ = 0;
 
     // Cache line 1 (64 bytes): cold growth/reclaim/config metadata.
-    std::atomic<block_pool_detail::HugePageArena*> huge_arena_{nullptr};
+    std::atomic<block_pool_detail::NumaHugePageArenaSet*> huge_arena_set_{nullptr};
     std::uint64_t reclaimed_bytes_ = 0;
     PoolReclaimPolicy policy_;
     std::uint32_t pages_per_segment_base_ = 0;
@@ -1492,6 +1564,9 @@ private:
     float growth_factor_ = 1.0f;
     std::uint32_t reclaimed_segments_ = 0;
     std::uint8_t huge_page_size_ = static_cast<std::uint8_t>(HugePageSize::MiB2);
+    std::atomic<std::uint8_t> numa_policy_{
+        static_cast<std::uint8_t>(multi_platforms::default_numa_policy())
+    };
     mutable SpinLock lock_;
 };
 

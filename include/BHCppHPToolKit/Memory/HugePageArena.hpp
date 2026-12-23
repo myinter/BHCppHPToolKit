@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "../MultiPlatforms/PlatformMemory.hpp"
 #include "../MultiThreadAndMutex/BHLocks.hpp"
 
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <iterator>
@@ -84,7 +87,9 @@ private:
 
 class HugePageMapping {
 public:
-    HugePageMapping(std::size_t size, int pageShift)
+    HugePageMapping(std::size_t size, int pageShift,
+                    std::uint32_t numaNode = 0,
+                    multi_platforms::NumaPolicy numaPolicy = multi_platforms::NumaPolicy::Off)
         : size_(size), ranges_(size) {
 #if BH_BLOCK_POOL_HAS_HUGETLB
         // Linux encodes log2(page size) in the six bits starting at bit 26.
@@ -96,9 +101,14 @@ public:
             throw std::system_error(errno, std::generic_category(), "mmap MAP_HUGETLB");
         }
         data_ = static_cast<unsigned char*>(mapped);
+        if (numaPolicy != multi_platforms::NumaPolicy::Off) {
+            (void)multi_platforms::bind_memory_to_numa(data_, size_, numaNode, numaPolicy);
+        }
 #else
         (void)size_;
         (void)pageShift;
+        (void)numaNode;
+        (void)numaPolicy;
         throw std::logic_error("BlockMemPool HugeTLB backend is unavailable");
 #endif
     }
@@ -165,10 +175,16 @@ private:
 
 class HugePageArena {
 public:
-    explicit HugePageArena(int pageShift)
-        : pageSize_(std::size_t{1} << pageShift), pageShift_(pageShift) {
+    explicit HugePageArena(int pageShift,
+                           std::uint32_t numaNode = 0,
+                           multi_platforms::NumaPolicy numaPolicy = multi_platforms::NumaPolicy::Off)
+        : pageSize_(std::size_t{1} << pageShift),
+          pageShift_(pageShift),
+          numaNode_(numaNode),
+          numaPolicy_(numaPolicy) {
         // Reserve one mapping at startup so configuration errors surface early.
-        mappings_.push_back(std::make_shared<HugePageMapping>(pageSize_, pageShift_));
+        mappings_.push_back(std::make_shared<HugePageMapping>(
+            pageSize_, pageShift_, numaNode_, numaPolicy_));
     }
 
     HugePageExtent allocate(std::size_t size) {
@@ -182,7 +198,8 @@ public:
         if (size > std::numeric_limits<std::size_t>::max() - (pageSize_ - 1))
             throw std::bad_alloc();
         const auto length = (size + pageSize_ - 1) / pageSize_ * pageSize_;
-        auto mapping = std::make_shared<HugePageMapping>(length, pageShift_);
+        auto mapping = std::make_shared<HugePageMapping>(
+            length, pageShift_, numaNode_, numaPolicy_);
         auto range = mapping->ranges().claim(size);
         mappings_.push_back(mapping);
         return {std::move(mapping), range};
@@ -191,8 +208,43 @@ public:
 private:
     const std::size_t pageSize_;
     const int pageShift_;
+    const std::uint32_t numaNode_;
+    const multi_platforms::NumaPolicy numaPolicy_;
     SmartLock lock_;
     std::vector<std::shared_ptr<HugePageMapping>> mappings_;
+};
+
+// Manages per-NUMA-node HugePageArena instances for a given huge-page shift so
+// threads on different NUMA nodes never suballocate remote huge-page slices.
+class NumaHugePageArenaSet {
+public:
+    static constexpr std::size_t kMaxNumaNodes = 64;
+
+    explicit NumaHugePageArenaSet(int pageShift) noexcept : pageShift_(pageShift) {
+        for (auto& slot : arenas_) slot.store(nullptr, std::memory_order_relaxed);
+    }
+
+    HugePageArena* arenaFor(std::uint32_t node, multi_platforms::NumaPolicy policy) {
+        if (!hasHugeTLB) return nullptr;
+        const std::size_t idx = (policy != multi_platforms::NumaPolicy::Off && node < kMaxNumaNodes)
+            ? static_cast<std::size_t>(node)
+            : 0u;
+        if (auto* existing = arenas_[idx].load(std::memory_order_acquire)) {
+            return existing;
+        }
+        SmartLock::Guard guard(lock_);
+        if (auto* existing = arenas_[idx].load(std::memory_order_relaxed)) {
+            return existing;
+        }
+        auto* created = new HugePageArena(pageShift_, static_cast<std::uint32_t>(idx), policy);
+        arenas_[idx].store(created, std::memory_order_release);
+        return created;
+    }
+
+private:
+    const int pageShift_;
+    SmartLock lock_;
+    std::array<std::atomic<HugePageArena*>, kMaxNumaNodes> arenas_{};
 };
 
 }  // namespace block_pool_detail
