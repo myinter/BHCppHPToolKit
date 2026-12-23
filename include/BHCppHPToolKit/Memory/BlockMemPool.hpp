@@ -31,6 +31,7 @@
 #include <bit>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -219,23 +220,74 @@ public:
         return pool;
     }
 
+    static constexpr std::size_t kDefaultShards = 8;
+    static constexpr std::size_t kMaxShards = 128;
+
+    static std::size_t recommendedShardCount(std::size_t threadCount = 0) noexcept {
+        if (threadCount == 0) {
+            const auto hw = std::thread::hardware_concurrency();
+            threadCount = hw > 0 ? static_cast<std::size_t>(hw) : kDefaultShards;
+        }
+        return normalizeShardCount(threadCount);
+    }
+
+    static std::size_t configureGlobalShards(std::size_t threadCount) noexcept {
+        return global().setShardCount(threadCount);
+    }
+
     explicit BlockMemPool(std::size_t minBlockSize = 64,
                           std::size_t maxPreallocatedBlockSize = 4096,
                           std::size_t pagesPerSegment = 1,
-                          bool synchronized = true)
+                          bool synchronized = true,
+                          std::size_t shardCount = 0)
         : _pageSize(multi_platforms::os_page_size()),
           _minBlockSize(normalizeMinBlockSize(minBlockSize)),
           _maxPreallocatedBlockSize(normalizeMaxBlockSize(maxPreallocatedBlockSize, _minBlockSize)),
           _pagesPerSegment(pagesPerSegment == 0 ? 1 : pagesPerSegment),
-          synchronized_(synchronized) {}
+          synchronized_(synchronized),
+          _shardCapacity(synchronized ? kMaxShards : 1),
+          _shardMask(synchronized
+                         ? ((shardCount == 0
+                                 ? std::max(kDefaultShards, recommendedShardCount())
+                                 : normalizeShardCount(shardCount)) - 1)
+                         : 0),
+          _buckets(std::make_unique<std::unique_ptr<Bucket>[]>(bucketSlots * _shardCapacity)),
+          _bucketPtrs(synchronized
+                          ? std::make_unique<std::atomic<Bucket*>[]>(bucketSlots * _shardCapacity)
+                          : nullptr) {
+        if (_bucketPtrs) {
+            const std::size_t totalSlots = bucketSlots * _shardCapacity;
+            for (std::size_t i = 0; i < totalSlots; ++i) {
+                _bucketPtrs[i].store(nullptr, std::memory_order_relaxed);
+            }
+        }
+    }
 
     // As with other allocators, all blocks and operations must finish before destruction.
     ~BlockMemPool() {
-        for (auto& shardArray : _buckets) {
-            for (auto& bucket : shardArray) {
-                if (bucket) destroyBucket(bucket.get());
+        for (std::size_t i = 0; i < bucketSlots; ++i) {
+            for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                if (auto& bucket = _buckets[bucketSlot(i, s)]) {
+                    destroyBucket(bucket.get());
+                }
             }
         }
+    }
+
+    std::size_t shardCount() const noexcept {
+        return synchronized_ ? (_shardMask.load(std::memory_order_relaxed) + 1) : 1;
+    }
+
+    // Dynamically adjusts active shard count for synchronized pools (rounded up to a power of two
+    // within [1, kMaxShards]; 0 selects recommendedShardCount()). Safe to call concurrently with
+    // allocations/releases.
+    std::size_t setShardCount(std::size_t shardCount) noexcept {
+        if (!synchronized_) return 1;
+        const std::size_t normalized = shardCount == 0
+            ? recommendedShardCount()
+            : normalizeShardCount(shardCount);
+        _shardMask.store(normalized - 1, std::memory_order_release);
+        return normalized;
     }
 
     BlockMemPool(const BlockMemPool&) = delete;
@@ -253,24 +305,27 @@ public:
 
         const auto index = sizeClass(std::max(requestedBytes, _minBlockSize));
         if (!synchronized_) return allocateLocal(index, requestedBytes, zeroInitialize);
-        const std::size_t shard = tlsShard() & (kShards - 1);
-        if (auto* bucket = _bucketPtrs[index][shard].load(std::memory_order_acquire)) {
+        const std::size_t mask = _shardMask.load(std::memory_order_relaxed);
+        const std::size_t shard = tlsShard() & mask;
+        const std::size_t slot = bucketSlot(index, shard);
+        if (auto* bucket = _bucketPtrs[slot].load(std::memory_order_acquire)) {
             return allocateFromBucket(*bucket, requestedBytes, zeroInitialize);
         }
         const auto bucketSize = std::size_t{1} << index;
         Bucket* bucketPtr = nullptr;
         {
             CatalogGuard write(_bucketMapLock, true, synchronized_);
-            auto& bucket = _buckets[index][shard];
+            auto& bucket = _buckets[slot];
             if (!bucket) {
                 bool seen = false;
-                for (const auto& existing : _buckets[index]) {
-                    if (existing) { seen = true; break; }
+                for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                    if (_buckets[bucketSlot(index, s)]) { seen = true; break; }
                 }
                 bucket = std::make_unique<Bucket>(
                     bucketSize, policy_.maxIdleSegments, policy_.autoReclaimOnRelease);
+                if (shard + 1 > _highWaterShards) _highWaterShards = shard + 1;
                 if (!seen) _bucketOrder[_bucketCount++] = bucketSize;
-                _bucketPtrs[index][shard].store(bucket.get(), std::memory_order_release);
+                _bucketPtrs[slot].store(bucket.get(), std::memory_order_release);
             }
             bucketPtr = bucket.get();
         }
@@ -306,8 +361,10 @@ public:
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
+            const auto idx = std::countr_zero(_bucketOrder[i]);
             bool active = false;
-            for (const auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+            for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
                 CatalogGuard bucketRead(bucket->lock, false, synchronized_);
                 if (bucket->segmentCount > 0) { active = true; break; }
@@ -323,8 +380,10 @@ public:
         sizes.reserve(_bucketCount);
         for (std::size_t i = 0; i < _bucketCount; ++i) {
             const auto size = _bucketOrder[i];
+            const auto idx = std::countr_zero(size);
             bool active = false;
-            for (const auto& bucket : _buckets[std::countr_zero(size)]) {
+            for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
                 CatalogGuard bucketRead(bucket->lock, false, synchronized_);
                 if (bucket->segmentCount > 0) { active = true; break; }
@@ -337,8 +396,10 @@ public:
     std::size_t totalSegmentCount() const noexcept {
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
-        for (const auto& shardArray : _buckets) {
-            for (const auto& bucket : shardArray) {
+        for (std::size_t i = 0; i < _bucketCount; ++i) {
+            const auto idx = std::countr_zero(_bucketOrder[i]);
+            for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
                 CatalogGuard bucketRead(bucket->lock, false, synchronized_);
                 count += bucket->segmentCount;
@@ -351,7 +412,9 @@ public:
         CatalogGuard write(_bucketMapLock, true, synchronized_);
         policy_ = policy;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            for (auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+            const auto idx = std::countr_zero(_bucketOrder[i]);
+            for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
                 CatalogGuard bucketWrite(bucket->lock, true, synchronized_);
                 bucket->maxIdleSegments.store(policy.maxIdleSegments, std::memory_order_relaxed);
@@ -369,7 +432,9 @@ public:
         PoolStats out;
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            for (const auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+            const auto idx = std::countr_zero(_bucketOrder[i]);
+            for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
                 CatalogGuard bucketRead(bucket->lock, false, synchronized_);
                 out.totalSegments += bucket->segmentCount;
@@ -399,7 +464,9 @@ public:
                 if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
                     break;
                 }
-                for (auto& bucket : _buckets[std::countr_zero(_bucketOrder[i])]) {
+                const auto idx = std::countr_zero(_bucketOrder[i]);
+                for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                    auto& bucket = _buckets[bucketSlot(idx, s)];
                     if (!bucket) continue;
                     if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
                         break;
@@ -495,8 +562,10 @@ public:
             std::size_t retained = 0;
             for (std::size_t i = 0; i < _bucketCount; ++i) {
                 const auto size = _bucketOrder[i];
+                const auto idx = std::countr_zero(size);
                 bool anyLive = false;
-                for (auto& bucket : _buckets[std::countr_zero(size)]) {
+                for (std::size_t s = 0; s < _highWaterShards; ++s) {
+                    auto& bucket = _buckets[bucketSlot(idx, s)];
                     if (!bucket) continue;
                     CatalogGuard bucketWrite(bucket->lock, true, synchronized_);
                     auto** link = &bucket->head;
@@ -703,12 +772,23 @@ private:
         }
     }
 
+    static std::size_t normalizeShardCount(std::size_t count) noexcept {
+        if (count <= 1) return 1;
+        if (count >= kMaxShards) return kMaxShards;
+        return std::bit_ceil(count);
+    }
+
+    std::size_t bucketSlot(std::size_t sizeIdx, std::size_t shard) const noexcept {
+        return sizeIdx * _shardCapacity + shard;
+    }
+
     ByteBlock allocateLocal(unsigned index, std::size_t bytes, bool zeroInitialize) {
-        auto& bucket = _buckets[index][0];
+        auto& bucket = _buckets[bucketSlot(index, 0)];
         if (!bucket) {
             const auto size = std::size_t{1} << index;
             bucket = std::make_unique<Bucket>(
                 size, policy_.maxIdleSegments, policy_.autoReclaimOnRelease);
+            if (_highWaterShards == 0) _highWaterShards = 1;
             _bucketOrder[_bucketCount++] = size;
         }
         if (!bucket->available) {
@@ -963,11 +1043,13 @@ private:
 
     mutable RWSmartLock _bucketMapLock;
     PoolReclaimPolicy policy_;
-    static constexpr std::size_t kShards = 8;
     // Power-of-two bins bootstrap the allocator without allocating through itself.
     static constexpr auto bucketSlots = std::numeric_limits<std::size_t>::digits;
-    std::array<std::array<std::unique_ptr<Bucket>, kShards>, bucketSlots> _buckets{};
-    std::array<std::array<std::atomic<Bucket*>, kShards>, bucketSlots> _bucketPtrs{};
+    const std::size_t _shardCapacity;
+    std::atomic<std::size_t> _shardMask;
+    std::size_t _highWaterShards = 0;
+    std::unique_ptr<std::unique_ptr<Bucket>[]> _buckets;
+    std::unique_ptr<std::atomic<Bucket*>[]> _bucketPtrs;
     std::array<std::size_t, bucketSlots> _bucketOrder{};
     std::size_t _bucketCount = 0;
 };

@@ -7,11 +7,9 @@ A header-only C++20 toolkit for servers, caches and task queues that frequently 
 - **复用内存。** 分段对象池按类型复用槽位，分块内存池按容量复用缓冲区。临时数据可使用线程本地池。
 
   **Reuse memory.** Segmented pools reuse slots by type. Block pools reuse buffers by capacity. Thread-local pools handle temporary data.
-
 - **明确所有权。** 池化工厂支持独占、共享和弱引用，普通类型无需继承基类。
 
   **Express ownership.** Pool-backed factories support unique, shared and weak ownership without requiring a base class.
-
 - **组织并发任务。** 使用线程池提交任务，配合智能锁和池化容器管理共享数据。
 
   **Schedule work.** Submit jobs to a worker pool and use lock guards to protect shared pooled containers.
@@ -67,6 +65,42 @@ Constructor arguments set the minimum block size, maximum preallocated size, pag
 
 For optional huge pages, call `BlockMemPool::enableHugePages(BlockMemPool::HugePageSize::MiB2)` once before the first allocation. It returns `false` on builds without HugeTLB support.
 
+### BlockMemPool 设计与进阶用法
+
+**BlockMemPool architecture and advanced usage**
+
+- **尺寸分桶与紧凑句柄**：通过 `bit_width(bytes - 1)` 将请求映射到 2 的幂尺寸桶（默认 64B 起，页粒度扩容）。返回的 `Block<T>` 句柄仅占 16 字节（`Segment*` + `slotIndex` + `byteSize`），内置引用计数并支持对齐检查的类型视图 `as<U>()`。
+- **动态分片与无锁热路径**：同步池按 `(sizeClass, shard)` 拆分 `alignas(64)` 的独立 `Bucket`，支持按线程数在运行期无锁动态调整分片数（上限 `kMaxShards = 128`，自动向上取整为 2 的幂）。热路径直接原子读取 `_bucketPtrs` 指针表，完全绕过全局目录锁；桶内分配仅持 `RWSmartLock` 读锁并通过 64 位原子位图 `CAS` 并发抢槽；常规释放完全无锁（原子 `fetch_and` + `fetch_sub`）。
+- **线程本地池**：`BlockMemPool::threadLocal()` 仅使用单分片、非原子引用计数和侵入式空闲链表，零锁零原子操作。
+- **两层内存回收**：共用 `PoolReclaimPolicy`——释放路径段归零且空段数超过 `maxIdleSegments`（默认 32）时自动回收最老空段；同时支持外部周期调用 `reclaim(nowMs, policy)`，按 `idleCooldownMs`（默认 30s）、`keepIdleSegments`（默认 1）与单次限流 `maxReclaimPerCall`（默认 4）平滑释放空闲段（启用 HugeTLB 时释放的切片归还给进程内 `HugePageArena` 复用）。
+- **Size classes and compact handles**: Requests map to power-of-two buckets via `bit_width(bytes - 1)` (starting at 64B by default, growing by OS pages). Each `Block<T>` handle is 16 bytes (`Segment*`, `slotIndex`, `byteSize`) with reference counting and alignment-checked `as<U>()` views.
+- **Dynamic sharding and lock-free hot paths**: Synchronized pools split each size class into 64B-aligned `Bucket` shards whose count can be adjusted lock-free at runtime up to `kMaxShards = 128` (rounded up to a power of two). Hot allocations bypass the global catalog lock via atomic `_bucketPtrs`, acquire only a shared `RWSmartLock` read lock per bucket, and claim slots lock-free with 64-bit atomic bitmap CAS; ordinary releases are completely lock-free.
+- **Thread-local pool**: `BlockMemPool::threadLocal()` uses a single shard, non-atomic reference counts, and an intrusive freelist with zero locks or atomics.
+- **Two-tier reclamation**: Shares `PoolReclaimPolicy`—the release path auto-reclaims the oldest empty segment once idle segments exceed `maxIdleSegments` (default 32), while periodic `reclaim(nowMs, policy)` smoothly trims segments older than `idleCooldownMs` (default 30s) down to `keepIdleSegments` (default 1), capped by `maxReclaimPerCall` (default 4). With HugeTLB enabled, reclaimed extents return to the process-wide `HugePageArena` for reuse.
+
+```cpp
+// 按并发线程数动态调整全局池分片数（自动向上取整到 2 的幂，上限 128）
+BlockMemPool::configureGlobalShards(16);
+
+// 显式构造池并指定初始分片数，运行期可并发安全地调整
+BlockMemPool customPool(64, 4096, 1, true, /*shardCount=*/8);
+customPool.setShardCount(BlockMemPool::recommendedShardCount(24)); // -> 32
+
+// 配置回收策略、查询统计并主动周期回收
+PoolReclaimPolicy policy;
+policy.keepIdleSegments = 1;
+policy.maxIdleSegments = 16;
+policy.idleCooldownMs = 30'000;
+policy.maxReclaimPerCall = 4;
+policy.autoReclaimOnRelease = true;
+BlockMemPool::global().setReclaimPolicy(policy);
+
+auto reclaimed = BlockMemPool::global().reclaim();
+auto stats = BlockMemPool::global().stats();
+(void)reclaimed;
+(void)stats;
+```
+
 ## 对象池与手动回收
 
 **Object pools and manual recycling**
@@ -98,12 +132,20 @@ local.deallocate(another);
 
 **Per-type huge pages and pool scope (Global / ThreadLocal)**
 
-`SegmentedObjectPool<T>` 支持按对象类型单独配置是否使用 Linux HugeTLB 大页批量分配（`MiB2` / `GiB1`），以及默认使用进程级共享池（`Global`）还是线程本地无锁池（`ThreadLocal`）。支持编译期特化 `SegmentedObjectPoolTraits<T>` 与运行期 `configure()` / `enableHugePages()` / `setDefaultScope()` 两种方式；在不支持 HugeTLB 的平台上会自动安全回退到常规对齐分配。线程本地池分配的对象必须在创建它的线程上且线程退出前销毁或回收。
+`SegmentedObjectPool<T>` 支持按对象类型单独配置是否使用 Linux `MAP_HUGETLB` 大页（`SegmentedObjectPoolHugePageSize::MiB2` / `GiB1`），以及默认使用进程级共享池（`Global`）还是线程本地无锁池（`ThreadLocal`）。与 `BlockMemPool` 全局一次性选择单一规格不同，`SegmentedObjectPool<T>` 允许不同类型在同一进程中分别选择 `2 MiB`、`1 GiB` 或关闭大页：
 
-`SegmentedObjectPool<T>` supports per-type configuration for Linux HugeTLB huge-page allocation (`MiB2` / `GiB1`) and default pool scope (`Global` shared pool vs. lock-free `ThreadLocal` pool). You can configure a type at compile time via `SegmentedObjectPoolTraits<T>` or at runtime via `configure()`, `enableHugePages()`, and `setDefaultScope()`. Platforms without HugeTLB support fall back safely to standard aligned allocation. Objects allocated from a `ThreadLocal` pool must be destroyed or recycled on the same thread before thread exit.
+- **共享 Arena 子分配**：`MiB2` 与 `GiB1` 各自维护一个进程级懒初始化的 `HugePageArena`。多个开启同一规格的类型共享底层大页映射，按系统普通页对齐切分为 `HugePageExtent` 给各个 `Segment`，避免每个类型各占整张大页造成浪费；`Segment` 被 `reclaim()` / `clear()` 回收时，切片归还给 `HugePageArena` 并与相邻空闲区间合并复用（底层大页映射保留到进程退出）。
+- **平台兼容与回退**：可用 `SegmentedObjectPool<T>::supportsHugePages()` 提前检查。非 Linux 或无 `MAP_HUGETLB` 支持的构建上会自动回退到常规对齐堆分配，且 `configure()` / `enableHugePages()` / `setHugePages()` 返回 `false`；若类型 `alignof(T) > osPageSize()`，段分配也会自动回退到普通对齐堆内存。Linux 开启大页前需在系统中预留对应规格的 hugepages，否则底层 `mmap(MAP_HUGETLB)` 会抛出 `std::system_error`；传入非法大页枚举值会抛出 `std::invalid_argument`。
+- **生效时机**：运行期调用 `enableHugePages()` / `configure()` 会立即更新已构造的 `SegmentedObjectPool<T>::instance()`（已有旧段保留原存储，后续新段从新大页 Arena 分配）；`thread_local_instance()` 在首次构造时读取当前配置。线程本地池分配的对象必须在创建它的线程上且线程退出前销毁或回收。
+
+`SegmentedObjectPool<T>` supports per-type Linux `MAP_HUGETLB` huge-page configuration (`SegmentedObjectPoolHugePageSize::MiB2` / `GiB1`) and default pool scope (`Global` vs. lock-free `ThreadLocal`). Unlike `BlockMemPool`'s single process-wide huge-page mode, different object types can independently choose `2 MiB`, `1 GiB`, or regular pages in the same process:
+
+- **Shared arena suballocation**: `MiB2` and `GiB1` each maintain a lazily initialized process-wide `HugePageArena`. Types sharing the same huge-page size suballocate base-page-aligned `HugePageExtent` slices from the same mappings instead of reserving a full huge page per type. Reclaimed segments merge their extents back into the arena for reuse (underlying huge-page mappings stay mapped until process exit).
+- **Platform fallback and constraints**: Check `SegmentedObjectPool<T>::supportsHugePages()` beforehand. Builds without `MAP_HUGETLB` safely fall back to aligned heap allocation and return `false` from `configure()` / `enableHugePages()` / `setHugePages()`. Types with `alignof(T) > osPageSize()` also fall back to regular aligned storage. On Linux, reserve sufficient hugepages in the OS beforehand or `mmap(MAP_HUGETLB)` will throw `std::system_error`; invalid enum values throw `std::invalid_argument`.
+- **When changes take effect**: Runtime `enableHugePages()` / `configure()` updates an already-constructed `SegmentedObjectPool<T>::instance()` immediately (existing segments keep their storage; newly grown segments use the new arena). `thread_local_instance()` reads the active configuration on first construction. Objects from a `ThreadLocal` pool must be destroyed or recycled on the owning thread before thread exit.
 
 ```cpp
-// 方式 1：编译期按类型特化（2 MiB 大页 + 线程本地池）
+// 方式 1：编译期特化 SegmentedObjectPoolTraits<T>（指定 2 MiB 大页 + 线程本地池）
 struct RequestScratch : PooledObject<RequestScratch> {
     int id = 0;
     explicit RequestScratch(int v) : id(v) {}
@@ -113,7 +155,7 @@ template <>
 struct SegmentedObjectPoolTraits<RequestScratch> {
     static constexpr bool use_huge_pages = true;
     static constexpr SegmentedObjectPoolHugePageSize huge_page_size =
-        SegmentedObjectPoolHugePageSize::MiB2;
+        SegmentedObjectPoolHugePageSize::MiB2; // 可选 MiB2 或 GiB1
     static constexpr SegmentedObjectPoolScope default_scope =
         SegmentedObjectPoolScope::ThreadLocal;
     static constexpr std::size_t min_pages_per_segment = 4;
@@ -124,12 +166,28 @@ struct SegmentedObjectPoolTraits<RequestScratch> {
 auto* scratch = RequestScratch::create(1);
 scratch->recycle();
 
-// 方式 2：运行期按类型配置（1 GiB 大页 + 切换 Global/ThreadLocal）
+// 方式 2：运行期按类型快捷开启指定规格大页（支持 MiB2 / GiB1）
+if (SegmentedObjectPool<Job>::supportsHugePages()) {
+    bool ok2m = SegmentedObjectPool<Job>::enableHugePages(
+        SegmentedObjectPoolHugePageSize::MiB2); // 为 Job 开启 2 MiB 大页
+    (void)ok2m;
+}
+
+// 方式 3：运行期按类型完整配置（例如为大对象/高频类型切换为 1 GiB 大页 + Global 作用域）
 SegmentedObjectPool<Job>::configure({
     .useHugePages = true,
     .hugePageSize = SegmentedObjectPoolHugePageSize::GiB1,
     .scope = SegmentedObjectPoolScope::Global,
 });
+
+// 方式 4：针对显式构造的单个池实例单独开关与查询状态
+SegmentedObjectPool<Job> customJobPool;
+customJobPool.setHugePages(true, SegmentedObjectPoolHugePageSize::MiB2);
+bool enabled = customJobPool.usingHugePages();
+auto size = customJobPool.hugePageSize();
+customJobPool.setHugePages(false); // 关闭后新段切回常规堆分配
+(void)enabled;
+(void)size;
 
 // 显式指定作用域获取池或创建对象
 auto& globalPool = SegmentedObjectPool<Job>::instance();
@@ -140,6 +198,72 @@ localJob->recycle();
 // 线程本地池化智能指针（同线程内零锁使用）
 auto localUnique = make_segmented_unique_local<std::string>("tmp");
 auto localShared = make_segmented_shared_local<std::string>("shared-tmp");
+```
+
+### SegmentedObjectPool 设计、弹性懒分片与主动回收
+
+**SegmentedObjectPool architecture, lazy sharding and reclamation**
+
+- **三层内存架构**：
+
+  - **L1 分段连续存储**：按页对齐分配 `Segment`（支持 `growth` 倍率扩容与 HugeTLB 大页），段内使用侵入式空闲链表复用槽位，保证对象地址局部性。
+  - **L2 竞争驱动懒加载分片**：构造时 `activeShardCount() == 0`，不预创建任何分片；`shardCount()` 作为上限（默认 8，最高 `kMaxShards = 64`）。申请时先对线程粘性分片执行 TTAS `try_lock`，无竞争时所有线程紧凑复用最少分片；仅当冲突探测后所有活跃分片均被占用且未达上限时，才按需懒加载新 `Shard`。跨线程归还时通过每分片无锁 `segmentCount` 跳过空分片。
+  - **L3 全局单例 TLS 批量缓存**：`instance()` 自动开启每线程 32 槽位本地栈（满 32 批量归还 8 个，空时批量补充 8 个），热路径零锁。
+- **本体瘦身与缓存行隔离**：`SegmentedObjectPool<T>` 压缩至 `<= 128` 字节（2 条 64B 缓存行），前 64B 集中放置单线程热字段与多线程 `shardCtrl_` 入口指针，后 64B 放冷路径策略与统计字段；`Shard` 热字段紧凑排布于前 64B；`thread_local_instance()` 不分配 `ShardControl`，零分片元数据开销。
+- **全局与按类型分片定制**：支持通过 `configureSegmentedObjectPoolGlobalShards(threads)` 一次性按线程数调整所有未覆盖类型的全局分片上限，也支持通过编译期 `SegmentedObjectPoolTraits<T>::shard_count`（向后兼容未定义该字段的特化）或运行期 `setDefaultShardCount(n)` / `configure({ .shardCount = n })` 为特定类型 `T` 单独定制上限（传 `0` 恢复跟随全局默认）。
+- **两层主动回收**：与 `BlockMemPool` 共用 `PoolReclaimPolicy`。释放路径超 `maxIdleSegments` 时自动摘除最老空段；主动回收提供 `reclaim()` / `atomic_reclaim()`（按冷却与限流平滑回收）及 `reclaimIdle()` / `atomic_reclaimIdle()`（立即回收全部空段），并可通过 `stats()` / `atomic_stats()` 观测存活对象、段数和已回收字节数。
+- **Three-tier architecture**:
+
+  - **L1 contiguous segments**: Page-aligned `Segment` allocations (supporting geometric `growth` and HugeTLB) with per-segment intrusive freelists for cache locality.
+  - **L2 contention-driven lazy sharding**: Starts with `activeShardCount() == 0` and uses `shardCount()` as the ceiling (default 8, max `kMaxShards = 64`). Allocations first `try_lock` the thread's sticky shard; uncontended traffic stays compact on minimal shards, and a new `Shard` is materialized only when all active shards are busy below the ceiling. Cross-thread returns skip empty shards lock-free via atomic `segmentCount`.
+  - **L3 per-thread TLS batch cache**: `instance()` enables a 32-slot thread-local stack (refilling/flushing in batches of 8) for lock-free hot paths.
+- **Compact layout and cache-line separation**: `SegmentedObjectPool<T>` fits within `<= 128` bytes (two 64B cache lines), packing single-thread hot fields and the `shardCtrl_` pointer into line 0 and cold config/stats into line 1. `Shard` hot fields fit in its first 64B line, and `thread_local_instance()` allocates no `ShardControl`.
+- **Global and per-type shard limits**: Call `configureSegmentedObjectPoolGlobalShards(threads)` once to scale the ceiling for all global singletons, or override individual types via `SegmentedObjectPoolTraits<T>::shard_count` (optional, backward-compatible) or runtime `setDefaultShardCount(n)` / `configure({ .shardCount = n })` (`0` restores following the global default).
+- **Two-tier reclamation**: Shares `PoolReclaimPolicy` with `BlockMemPool`—auto-reclaims on release above `maxIdleSegments`, and supports periodic `reclaim()` / `atomic_reclaim()`, immediate `reclaimIdle()` / `atomic_reclaimIdle()`, and `stats()` / `atomic_stats()`.
+
+```cpp
+// 1. 服务启动时按总线程数统一配置所有类型全局对象池的分片上限
+configureSegmentedObjectPoolGlobalShards(16); // 自动向上取整到 2 的幂（上限 64）
+
+// 2. 为高频/低频类型单独定制分片上限（运行期覆盖，不受全局调整影响）
+SegmentedObjectPool<Job>::setDefaultShardCount(32); // 仅 Job 类型上限 32
+SegmentedObjectPool<Job>::setDefaultShardCount(0);  // 恢复跟随全局默认
+
+// 3. 编译期按类型特化分片上限
+struct HotPacket {
+    std::uint64_t seq = 0;
+    void mark_in_use() noexcept {}
+};
+template <>
+struct SegmentedObjectPoolTraits<HotPacket> {
+    static constexpr bool use_huge_pages = false;
+    static constexpr SegmentedObjectPoolHugePageSize huge_page_size =
+        SegmentedObjectPoolHugePageSize::MiB2;
+    static constexpr SegmentedObjectPoolScope default_scope =
+        SegmentedObjectPoolScope::Global;
+    static constexpr std::size_t min_pages_per_segment = 1;
+    static constexpr double growth_factor = 1.0;
+    static constexpr std::size_t shard_count = 32; // 单独定制上限
+};
+
+// 4. 观测分片状态与主动周期回收
+auto& jobPool = SegmentedObjectPool<Job>::instance();
+std::size_t ceiling = jobPool.shardCount();       // 当前分片上限
+std::size_t active  = jobPool.activeShardCount(); // 实际已懒加载的分片数
+
+PoolReclaimPolicy objPolicy;
+objPolicy.keepIdleSegments = 1;
+objPolicy.maxIdleSegments = 32;
+objPolicy.idleCooldownMs = 30'000;
+objPolicy.maxReclaimPerCall = 4;
+jobPool.setReclaimPolicy(objPolicy);
+
+auto objReclaimed = jobPool.atomic_reclaim();     // 周期平滑回收
+auto objStats     = jobPool.atomic_stats();
+(void)ceiling;
+(void)active;
+(void)objReclaimed;
+(void)objStats;
 ```
 
 ## 池化智能指针：独占、共享与弱引用
@@ -512,7 +636,7 @@ void readWriteLock() {
     });
 
     BHGCD::queues.ui.enqueue([&]() {
-        
+      
         rwLock.writeLock();
         std::cout<<"写入任务 1"<<std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
@@ -520,7 +644,7 @@ void readWriteLock() {
         rwLock.writeUnlock();
 
     });
-    
+  
     BHGCD::queues.ui.enqueue([&]() {
 
         rwLock.readLock();
@@ -532,7 +656,7 @@ void readWriteLock() {
     });
 
     BHGCD::queues.ui.enqueue([&]() {
-        
+      
         rwLock.writeLock();
         std::cout<<"写入任务 2 "<<std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
@@ -541,9 +665,9 @@ void readWriteLock() {
 
     });
 
-    
+  
     BHGCD::queues.ui.enqueue([&]() {
-        
+      
         rwLock.writeLock();
         std::cout<<"写入任务 K"<<std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
@@ -559,7 +683,7 @@ void readWriteLock() {
         std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
         std::cout<<"读取任务 S 完成"<<std::endl;
         rwLock.readUnlock();
-    
+  
 
     });
 
@@ -581,14 +705,14 @@ void readWriteLock() {
         std::this_thread::sleep_for(std::chrono::milliseconds(rand() % 5000));
         std::cout<<"读取任务 2 完成"<<std::endl;
         rwLock.readUnlock();
-        
+      
 
 
     });
 
 
     BHGCD::queues.ui.enqueue([&]() {
-        
+      
         rwLock.writeLock();
         std::cout<<"写入任务 s"<<std::endl;
         std::cout<<"写入任务完成 s"<<std::endl;
@@ -602,7 +726,7 @@ void readWriteLock() {
 
 读写并行操作互斥的效果 / The effect of mutual exclusion for read-write parallel operations:
 
-``` text
+```text
 读取任务 0
 读取任务 0 完成
 写入任务 1
@@ -621,7 +745,6 @@ void readWriteLock() {
 写入任务完成 2 
 写入任务 s
 写入任务完成 s
-
 ```
 
 #### AtomicSemaphore 多线程同步打印
@@ -714,7 +837,7 @@ AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         });
     }
-    
+  
     // 再次提交barrier任务
     BHGCD::queues.ui.enqueueBarrier([]() {
         std::cout << "\n [UI] Barrier Task running (waits all before, blocks after) on thread "
@@ -763,7 +886,6 @@ AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-AABC-
 [UI] Task 27 after barrier, running on thread 0x16ff13000
 [UI] Task 28 after barrier, running on thread 0x17002b000
 [UI] Task 29 after barrier, running on thread 0x16ff9f000
-
 ```
 
 功能说明：演示 barrier 任务阻塞普通任务的执行顺序，类似 iOS/MacOS GCD 的行为。`BHGCDController` 提供的任务队列可以在多线程环境下保证任务开启的先后顺序，使用 FIFO 顺序触发任务执行；同时可以利用 barrier 方式派发任务实现读写互斥，或者任务的分组/分阶段。
@@ -777,7 +899,7 @@ Description: barrier tasks block subsequent normal tasks, mimicking iOS/macOS GC
 ```cpp
 #include <iostream>
 #include "BHSync.hpp"
-    
+  
     // 申请一个有效的组的id，用于将任务组合起来
     // Apply for an effective group ID to combine the tasks together
     int groupId = BHGCD::queues.ui.getGroupId();
@@ -817,7 +939,6 @@ Description: barrier tasks block subsequent normal tasks, mimicking iOS/macOS GC
     // 将group启动起来
     // Fire up the group of tasks
     BHGCD::queues.ui.fireGroup(groupId);
-
 ```
 
 ```text
@@ -830,7 +951,6 @@ Description: barrier tasks block subsequent normal tasks, mimicking iOS/macOS GC
   孩子吃饭 Child eating
   妈妈吃饭 Mother eating 
   一家人口都吃完饭了！ The entire family has finished eating!
-
 ```
 
 #### SmartLock 与 std::mutex 性能对比
@@ -901,7 +1021,6 @@ void testStdMutex(size_t numThreads, size_t iterations) {
               << ", Counter=" << counter
               << ", Time=" << elapsed << "ms\n";
 }
-
 ```
 
 性能差异 Difference in performance:
@@ -938,8 +1057,8 @@ Add simulated 100ns time-consuming operation within the critical section:
 Add simulated 50us time-consuming operation within the critical section:
 
 ```text
-[SmartLock] Threads=8, Iterations=4000, Counter=32000, Time=76ms
-[std::mutex] Threads=8, Iterations=4000, Counter=32000, Time=440ms
+[SmartLock] Threads=8, Iterations=4000, Counter=32000, Time=760ms
+[std::mutex] Threads=8, Iterations=4000, Counter=32000, Time=2403ms
 ```
 
 临界区内添加模拟的 100us 耗时操作：
@@ -947,8 +1066,8 @@ Add simulated 50us time-consuming operation within the critical section:
 Add simulated 100us time-consuming operation within the critical section:
 
 ```text
-[SmartLock] Threads=8, Iterations=4000, Counter=32000, Time=84ms
-[std::mutex]  Threads=8, Iterations=4000, Counter=32000, Time=641ms
+[SmartLock] Threads=8, Iterations=4000, Counter=32000, Time=845ms
+[std::mutex]  Threads=8, Iterations=4000, Counter=32000, Time=2641ms
 ```
 
 结论：无论临界区内是否包含耗时操作，`SmartLock` 显著降低的开销都可以成倍提高并发任务之间同步时的性能。实际结果随平台变化，建议在目标环境测量。

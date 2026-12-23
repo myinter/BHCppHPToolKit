@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -54,6 +55,7 @@ struct SegmentedObjectPoolConfig {
     SegmentedObjectPoolScope scope = SegmentedObjectPoolScope::Global;
     std::size_t minPagesPerSegment = 0;
     double growth = 1.0;
+    std::size_t shardCount = 0;
 };
 
 // Specialize per type T to customize huge-page allocation and default pool scope at compile time.
@@ -64,9 +66,39 @@ struct SegmentedObjectPoolTraits {
     static constexpr SegmentedObjectPoolScope default_scope = SegmentedObjectPoolScope::Global;
     static constexpr std::size_t min_pages_per_segment = 0;
     static constexpr double growth_factor = 1.0;
+    static constexpr std::size_t shard_count = 0;  // 0 -> follow global default shard count
 };
 
 namespace segmented_pool_detail {
+
+inline constexpr std::size_t kDefaultShards = 8;
+inline constexpr std::size_t kMaxShards = 64;
+
+inline std::size_t osPageSize() noexcept {
+    static const std::size_t pageSize = multi_platforms::os_page_size();
+    return pageSize;
+}
+
+inline std::size_t normalizeShardCount(std::size_t count) noexcept {
+    if (count <= 1) return 1;
+    if (count >= kMaxShards) return kMaxShards;
+    return std::bit_ceil(count);
+}
+
+inline std::size_t recommendedShardCount(std::size_t threadCount = 0) noexcept {
+    if (threadCount == 0) {
+        const auto hw = std::thread::hardware_concurrency();
+        threadCount = hw > 0 ? static_cast<std::size_t>(hw) : kDefaultShards;
+    }
+    return normalizeShardCount(threadCount);
+}
+
+inline std::atomic<std::size_t>& globalDefaultShardMask() noexcept {
+    static std::atomic<std::size_t> mask{
+        std::max(kDefaultShards, recommendedShardCount()) - 1
+    };
+    return mask;
+}
 
 inline block_pool_detail::HugePageArena* sharedHugePageArena(SegmentedObjectPoolHugePageSize size) {
     if (size != SegmentedObjectPoolHugePageSize::MiB2 &&
@@ -87,6 +119,19 @@ inline block_pool_detail::HugePageArena* sharedHugePageArena(SegmentedObjectPool
 }
 
 } // namespace segmented_pool_detail
+
+inline std::size_t configureSegmentedObjectPoolGlobalShards(std::size_t threadCount) noexcept {
+    const std::size_t normalized = threadCount == 0
+        ? segmented_pool_detail::recommendedShardCount()
+        : segmented_pool_detail::normalizeShardCount(threadCount);
+    segmented_pool_detail::globalDefaultShardMask().store(
+        normalized - 1, std::memory_order_release);
+    return normalized;
+}
+
+inline std::size_t segmentedObjectPoolGlobalShardCount() noexcept {
+    return segmented_pool_detail::globalDefaultShardMask().load(std::memory_order_relaxed) + 1;
+}
 
 // ----------------------------
 // SegmentedObjectPool 定义 / Definition
@@ -126,6 +171,10 @@ class SegmentedObjectPool {
     // 用于确保对象回收的线程安全 Used to ensure thread safety for object recycling
     struct SpinLock {
         std::atomic<bool> flag{false};
+        inline bool try_lock() noexcept {
+            return !flag.load(std::memory_order_relaxed) &&
+                   !flag.exchange(true, std::memory_order_acquire);
+        }
         inline void lock() noexcept {
             unsigned spins = 0;
             for (;;) {
@@ -164,8 +213,27 @@ public:
     using Scope = SegmentedObjectPoolScope;
     using Config = SegmentedObjectPoolConfig;
 
+    static constexpr std::size_t kDefaultShards = segmented_pool_detail::kDefaultShards;
+    static constexpr std::size_t kMaxShards = segmented_pool_detail::kMaxShards;
+
+    static std::size_t recommendedShardCount(std::size_t threadCount = 0) noexcept {
+        return segmented_pool_detail::recommendedShardCount(threadCount);
+    }
+
+    static std::size_t configureGlobalShards(std::size_t threadCount) noexcept {
+        return configureSegmentedObjectPoolGlobalShards(threadCount);
+    }
+
     static constexpr bool supportsHugePages() noexcept {
         return block_pool_detail::hasHugeTLB;
+    }
+
+    static constexpr std::size_t traitShardCount() noexcept {
+        if constexpr (requires { SegmentedObjectPoolTraits<T>::shard_count; }) {
+            return static_cast<std::size_t>(SegmentedObjectPoolTraits<T>::shard_count);
+        } else {
+            return 0;
+        }
     }
 
     static Config defaultConfig() noexcept {
@@ -175,10 +243,14 @@ public:
         cfg.scope = SegmentedObjectPoolTraits<T>::default_scope;
         cfg.minPagesPerSegment = SegmentedObjectPoolTraits<T>::min_pages_per_segment;
         cfg.growth = SegmentedObjectPoolTraits<T>::growth_factor;
+        const std::size_t rawShards = traitShardCount();
+        cfg.shardCount = rawShards > 0
+            ? segmented_pool_detail::normalizeShardCount(rawShards)
+            : 0;
         return cfg;
     }
 
-    // Configure per-type defaults (huge pages, huge page size, and Global/ThreadLocal scope).
+    // Configure per-type defaults (huge pages, huge page size, shard count, and Global/ThreadLocal scope).
     // Returns true if huge pages are active (or not requested), false if huge pages were requested
     // on a platform without HugeTLB support.
     static bool configure(const Config& config) {
@@ -187,6 +259,9 @@ public:
             throw std::invalid_argument("unsupported SegmentedObjectPool huge page size");
         }
         Config effective = config;
+        if (effective.shardCount > 0) {
+            effective.shardCount = segmented_pool_detail::normalizeShardCount(effective.shardCount);
+        }
         block_pool_detail::HugePageArena* arena = nullptr;
         bool hugeOk = true;
         if (effective.useHugePages) {
@@ -203,8 +278,24 @@ public:
         // Also update the global singleton if it has already been constructed.
         if (auto* globalPool = globalInstancePtr().load(std::memory_order_acquire)) {
             globalPool->applyHugePageConfig(effective.useHugePages, effective.hugePageSize, arena);
+            globalPool->applyShardCountConfig(effective.shardCount);
         }
         return hugeOk;
+    }
+
+    // Configure shard count specifically for type T (0 restores following the global default).
+    static std::size_t setDefaultShardCount(std::size_t shardCount) {
+        auto cfg = currentConfig();
+        cfg.shardCount = shardCount > 0
+            ? segmented_pool_detail::normalizeShardCount(shardCount)
+            : 0;
+        (void)configure(cfg);
+        return defaultShardCount();
+    }
+
+    static std::size_t defaultShardCount() noexcept {
+        const std::size_t configured = currentConfig().shardCount;
+        return configured > 0 ? configured : segmentedObjectPoolGlobalShardCount();
     }
 
     static bool enableHugePages(HugePageSize size = HugePageSize::MiB2) {
@@ -236,7 +327,9 @@ public:
         // Explicitly constructed pools still release their segments via RAII.
         static auto* const inst = [] {
             auto* pool = new SegmentedObjectPool(currentConfig());
-            pool->useTlsCache_ = true;
+            if (pool->shardCtrl_) {
+                pool->shardCtrl_->useTlsCache = true;
+            }
             globalInstancePtr().store(pool, std::memory_order_release);
             return pool;
         }();
@@ -246,7 +339,7 @@ public:
     // Thread-local pool for lock-free per-thread allocation of T.
     // Objects allocated from this pool must be destroyed on the same thread before thread exit.
     inline static SegmentedObjectPool& thread_local_instance() {
-        thread_local SegmentedObjectPool inst(currentConfig());
+        thread_local SegmentedObjectPool inst(ThreadLocalTag{}, currentConfig());
         return inst;
     }
 
@@ -259,11 +352,13 @@ public:
     }
 
     explicit SegmentedObjectPool(const Config& config)
-        : page_size_(multi_platforms::os_page_size()),
-          slot_size_(foudations::round_up(std::max(sizeof(T), sizeof(void*)), alignof(T))),
+        : shardCtrl_(std::make_unique<ShardControl>(
+              config.shardCount > 0
+                  ? segmented_pool_detail::normalizeShardCount(config.shardCount)
+                  : 0)),
           pages_per_segment_base_(compute_min_pages(config.minPagesPerSegment)),
-          growth_factor_(config.growth > 1.0 ? config.growth : 1.0),
-          huge_page_size_(config.hugePageSize) {
+          growth_factor_(static_cast<float>(config.growth > 1.0 ? config.growth : 1.0)),
+          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)) {
         if (config.useHugePages) {
             auto* arena = segmented_pool_detail::sharedHugePageArena(config.hugePageSize);
             if (arena) {
@@ -272,18 +367,48 @@ public:
         }
     }
 
-    explicit SegmentedObjectPool(std::size_t min_pages_per_segment = 0, double growth = 1.0)
-    : page_size_(multi_platforms::os_page_size()),
-      slot_size_(foudations::round_up(std::max(sizeof(T), sizeof(void*)), alignof(T))),
-      pages_per_segment_base_(compute_min_pages(min_pages_per_segment)),
-      growth_factor_(growth > 1.0 ? growth : 1.0),
-      huge_page_size_(SegmentedObjectPoolTraits<T>::huge_page_size) {
+    explicit SegmentedObjectPool(std::size_t min_pages_per_segment = 0,
+                                 double growth = 1.0,
+                                 std::size_t shardCount = 0)
+        : shardCtrl_(std::make_unique<ShardControl>(
+              effectiveInitialShardCount(shardCount) > 0
+                  ? segmented_pool_detail::normalizeShardCount(
+                        effectiveInitialShardCount(shardCount))
+                  : 0)),
+          pages_per_segment_base_(compute_min_pages(min_pages_per_segment)),
+          growth_factor_(static_cast<float>(growth > 1.0 ? growth : 1.0)),
+          huge_page_size_(static_cast<std::uint8_t>(SegmentedObjectPoolTraits<T>::huge_page_size)) {
         if constexpr (SegmentedObjectPoolTraits<T>::use_huge_pages) {
-            auto* arena = segmented_pool_detail::sharedHugePageArena(huge_page_size_);
+            auto* arena = segmented_pool_detail::sharedHugePageArena(
+                SegmentedObjectPoolTraits<T>::huge_page_size);
             if (arena) {
                 huge_arena_.store(arena, std::memory_order_release);
             }
         }
+    }
+
+    // Configured maximum shard limit (kShards ceiling) for this pool.
+    std::size_t shardCount() const noexcept {
+        if (!shardCtrl_) return 1;
+        return maxShardLimit();
+    }
+
+    // Number of shards actually materialized on demand due to contention so far.
+    std::size_t activeShardCount() const noexcept {
+        if (!shardCtrl_) return 0;
+        return shardCtrl_->activeShards.load(std::memory_order_acquire);
+    }
+
+    // Dynamically adjusts shard limit for this pool instance (rounded up to a power of two
+    // within [1, kMaxShards]; 0 selects recommendedShardCount()). Safe to call concurrently.
+    std::size_t setShardCount(std::size_t shardCount) noexcept {
+        if (!shardCtrl_) return 1;
+        const std::size_t normalized = shardCount == 0
+            ? recommendedShardCount()
+            : segmented_pool_detail::normalizeShardCount(shardCount);
+        shardCtrl_->localMaxShards.store(
+            static_cast<std::uint8_t>(normalized), std::memory_order_release);
+        return normalized;
     }
 
     bool setHugePages(bool enabled, HugePageSize size = HugePageSize::MiB2) {
@@ -301,7 +426,7 @@ public:
     }
 
     HugePageSize hugePageSize() const noexcept {
-        return huge_page_size_;
+        return static_cast<HugePageSize>(huge_page_size_);
     }
 
     ~SegmentedObjectPool() { clear(); }
@@ -339,9 +464,13 @@ public:
     // Raw slots let allocate_shared construct and destroy its control block
     // outside the pool lock, including callbacks that may re-enter this pool.
     T* atomic_allocate_storage() {
-        if (useTlsCache_) {
+        if (!shardCtrl_) {
+            LockGuard g(lock_);
+            return static_cast<T*>(takeSlot());
+        }
+        if (shardCtrl_->useTlsCache) {
             auto& cache = tlsCache();
-            const std::uint64_t epoch = clearEpoch_.load(std::memory_order_acquire);
+            const std::uint32_t epoch = shardCtrl_->clearEpoch.load(std::memory_order_acquire);
             if (cache.epoch != epoch) {
                 cache.count = 0;
                 cache.epoch = epoch;
@@ -356,14 +485,23 @@ public:
                 return static_cast<T*>(cache.slots[--cache.count]);
             }
         }
-        return static_cast<T*>(atomicTakeFromShard(tlsShard() & (kShards - 1)));
+        return static_cast<T*>(atomicTakeFromShards());
     }
 
     void atomic_deallocate_storage(T* slot) noexcept {
         if (!slot) return;
-        if (useTlsCache_) {
+        if (!shardCtrl_) {
+            Segment* victim = nullptr;
+            {
+                LockGuard g(lock_);
+                victim = returnSlot(slot);
+            }
+            if (victim) destroySegment(victim);
+            return;
+        }
+        if (shardCtrl_->useTlsCache) {
             auto& cache = tlsCache();
-            const std::uint64_t epoch = clearEpoch_.load(std::memory_order_acquire);
+            const std::uint32_t epoch = shardCtrl_->clearEpoch.load(std::memory_order_acquire);
             if (cache.epoch != epoch) {
                 cache.count = 0;
                 cache.epoch = epoch;
@@ -406,9 +544,9 @@ public:
     void setReclaimPolicy(const PoolReclaimPolicy& policy) noexcept {
         LockGuard g(lock_);
         policy_ = policy;
-        for (auto& shard : shards_) {
-            LockGuard sg(shard.lock);
-            shard.policy = policy;
+        if (shardCtrl_) {
+            shardCtrl_->autoReclaimMaxIdle.store(policy.maxIdleSegments, std::memory_order_relaxed);
+            shardCtrl_->autoReclaimEnabled.store(policy.autoReclaimOnRelease, std::memory_order_release);
         }
     }
 
@@ -425,13 +563,18 @@ public:
         out.reclaimedSegments = reclaimed_segments_;
         out.reclaimedBytes = reclaimed_bytes_;
         for (const Segment* seg : sortedSegments_) out.reservedBytes += seg->storageBytes;
-        for (const auto& shard : shards_) {
-            out.liveObjects += shard.liveCount;
-            out.totalSegments += static_cast<std::uint32_t>(shard.sortedSegments.size());
-            out.emptySegments += shard.emptyCount;
-            out.reclaimedSegments += shard.reclaimedSegments;
-            out.reclaimedBytes += shard.reclaimedBytes;
-            for (const Segment* seg : shard.sortedSegments) out.reservedBytes += seg->storageBytes;
+        if (shardCtrl_) {
+            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
+            for (std::size_t s = 0; s < upper; ++s) {
+                const auto* shard = shardCtrl_->shards[s].load(std::memory_order_acquire);
+                if (!shard) continue;
+                out.liveObjects += shard->liveCount;
+                out.totalSegments += static_cast<std::uint32_t>(shard->sortedSegments.size());
+                out.emptySegments += shard->emptyCount;
+                out.reclaimedSegments += shard->reclaimedSegments;
+                out.reclaimedBytes += shard->reclaimedBytes;
+                for (const Segment* seg : shard->sortedSegments) out.reservedBytes += seg->storageBytes;
+            }
         }
         return out;
     }
@@ -447,14 +590,19 @@ public:
             out.reclaimedBytes += reclaimed_bytes_;
             for (const Segment* seg : sortedSegments_) out.reservedBytes += seg->storageBytes;
         }
-        for (auto& shard : shards_) {
-            LockGuard sg(shard.lock);
-            out.liveObjects += shard.liveCount;
-            out.totalSegments += static_cast<std::uint32_t>(shard.sortedSegments.size());
-            out.emptySegments += shard.emptyCount;
-            out.reclaimedSegments += shard.reclaimedSegments;
-            out.reclaimedBytes += shard.reclaimedBytes;
-            for (const Segment* seg : shard.sortedSegments) out.reservedBytes += seg->storageBytes;
+        if (shardCtrl_) {
+            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
+            for (std::size_t s = 0; s < upper; ++s) {
+                auto* shard = shardCtrl_->shards[s].load(std::memory_order_acquire);
+                if (!shard) continue;
+                LockGuard sg(shard->lock);
+                out.liveObjects += shard->liveCount;
+                out.totalSegments += static_cast<std::uint32_t>(shard->sortedSegments.size());
+                out.emptySegments += shard->emptyCount;
+                out.reclaimedSegments += shard->reclaimedSegments;
+                out.reclaimedBytes += shard->reclaimedBytes;
+                for (const Segment* seg : shard->sortedSegments) out.reservedBytes += seg->storageBytes;
+            }
         }
         return out;
     }
@@ -487,13 +635,19 @@ public:
             LockGuard g(lock_);
             collectEmptyLocked(nowMs, policy, toDeleteHead, result);
         }
-        const std::size_t startShard =
-            reclaimCursor_.fetch_add(1, std::memory_order_relaxed) & (kShards - 1);
-        for (std::size_t offset = 0; offset < kShards; ++offset) {
-            if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) break;
-            auto& shard = shards_[(startShard + offset) & (kShards - 1)];
-            LockGuard sg(shard.lock);
-            collectEmptyShardLocked(shard, nowMs, policy, toDeleteHead, result);
+        if (shardCtrl_) {
+            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
+            if (upper > 0) {
+                const std::size_t startShard =
+                    shardCtrl_->reclaimCursor.fetch_add(1, std::memory_order_relaxed) % upper;
+                for (std::size_t offset = 0; offset < upper; ++offset) {
+                    if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) break;
+                    auto* shard = shardCtrl_->shards[(startShard + offset) % upper].load(std::memory_order_acquire);
+                    if (!shard || shard->segmentCount.load(std::memory_order_acquire) == 0) continue;
+                    LockGuard sg(shard->lock);
+                    collectEmptyShardLocked(*shard, nowMs, policy, toDeleteHead, result);
+                }
+            }
         }
         destroySegmentList(toDeleteHead);
         return result;
@@ -532,18 +686,24 @@ public:
         live_count_ = 0;
         empty_count_ = 0;
         next_pages_hint_ = pages_per_segment_base_;
-        for (auto& shard : shards_) {
-            LockGuard sg(shard.lock);
-            for (Segment* seg : shard.sortedSegments) destroySegment(seg);
-            shard.sortedSegments.clear();
-            shard.availHead = nullptr;
-            shard.emptyHead = nullptr;
-            shard.emptyTail = nullptr;
-            shard.liveCount = 0;
-            shard.emptyCount = 0;
-            shard.nextPagesHint = pages_per_segment_base_;
+        if (shardCtrl_) {
+            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
+            for (std::size_t s = 0; s < upper; ++s) {
+                auto* shard = shardCtrl_->shards[s].load(std::memory_order_acquire);
+                if (!shard) continue;
+                LockGuard sg(shard->lock);
+                for (Segment* seg : shard->sortedSegments) destroySegment(seg);
+                shard->sortedSegments.clear();
+                shard->segmentCount.store(0, std::memory_order_release);
+                shard->availHead = nullptr;
+                shard->emptyHead = nullptr;
+                shard->emptyTail = nullptr;
+                shard->liveCount = 0;
+                shard->emptyCount = 0;
+                shard->nextPagesHint = pages_per_segment_base_;
+            }
+            shardCtrl_->clearEpoch.fetch_add(1, std::memory_order_release);
         }
-        clearEpoch_.fetch_add(1, std::memory_order_release);
     }
 
     std::uint32_t live() const noexcept { return live_count_; }
@@ -555,32 +715,105 @@ public:
     }
 
 private:
-    static constexpr std::size_t kShards = 8;
+    static constexpr std::size_t kSlotSize =
+        ((sizeof(T) > sizeof(void*) ? sizeof(T) : sizeof(void*)) + alignof(T) - 1) &
+        ~(alignof(T) - 1);
     static constexpr std::uint32_t kTlsMax = 32;
     static constexpr std::uint32_t kTlsBatch = 8;
 
+    struct ThreadLocalTag {};
+
+    explicit SegmentedObjectPool(ThreadLocalTag, const Config& config)
+        : shardCtrl_(nullptr),
+          pages_per_segment_base_(compute_min_pages(config.minPagesPerSegment)),
+          growth_factor_(static_cast<float>(config.growth > 1.0 ? config.growth : 1.0)),
+          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)) {
+        if (config.useHugePages) {
+            auto* arena = segmented_pool_detail::sharedHugePageArena(config.hugePageSize);
+            if (arena) {
+                huge_arena_.store(arena, std::memory_order_release);
+            }
+        }
+    }
+
+    // Hot fields packed into the first 64B cache line.
     struct alignas(64) Shard {
         SpinLock lock;
-        std::vector<Segment*> sortedSegments;
+        std::atomic<std::uint32_t> segmentCount{0};
         Segment* availHead = nullptr;
+        std::vector<Segment*> sortedSegments;
         Segment* emptyHead = nullptr;
         Segment* emptyTail = nullptr;
-        std::size_t nextPagesHint = 0;
-        std::uint64_t reclaimedBytes = 0;
         std::uint32_t liveCount = 0;
         std::uint32_t emptyCount = 0;
+        std::uint64_t reclaimedBytes = 0;
+        std::uint32_t nextPagesHint = 0;
         std::uint32_t reclaimedSegments = 0;
-        PoolReclaimPolicy policy;
     };
+
+    struct ShardControl {
+        explicit ShardControl(std::size_t localLimit) noexcept
+            : localMaxShards(static_cast<std::uint8_t>(localLimit)) {
+            for (auto& s : shards) s.store(nullptr, std::memory_order_relaxed);
+        }
+
+        ~ShardControl() {
+            const std::size_t n = activeShards.load(std::memory_order_acquire);
+            for (std::size_t i = 0; i < n; ++i) {
+                delete shards[i].load(std::memory_order_relaxed);
+            }
+        }
+
+        std::array<std::atomic<Shard*>, kMaxShards> shards{};
+        std::atomic<std::uint32_t> clearEpoch{0};
+        std::atomic<std::uint32_t> autoReclaimMaxIdle{32};
+        std::atomic<std::uint8_t> activeShards{0};
+        std::atomic<std::uint8_t> localMaxShards{0};  // 0 -> follow global default
+        std::atomic<std::uint8_t> reclaimCursor{0};
+        std::atomic<bool> autoReclaimEnabled{true};
+        bool useTlsCache = false;
+        SpinLock growLock;
+    };
+
+    struct LockedShard {
+        Shard* shard = nullptr;
+        std::size_t index = 0;
+        LockedShard() = default;
+        LockedShard(Shard* s, std::size_t idx) noexcept : shard(s), index(idx) {}
+        ~LockedShard() {
+            if (shard) shard->lock.unlock();
+        }
+        LockedShard(const LockedShard&) = delete;
+        LockedShard& operator=(const LockedShard&) = delete;
+        LockedShard(LockedShard&& o) noexcept : shard(o.shard), index(o.index) { o.shard = nullptr; }
+    };
+
+    static constexpr std::size_t effectiveInitialShardCount(std::size_t explicitCount) noexcept {
+        return explicitCount > 0 ? explicitCount : traitShardCount();
+    }
+
+    void applyShardCountConfig(std::size_t shardCount) noexcept {
+        if (!shardCtrl_) return;
+        const std::size_t limit = shardCount > 0
+            ? segmented_pool_detail::normalizeShardCount(shardCount)
+            : 0;
+        shardCtrl_->localMaxShards.store(
+            static_cast<std::uint8_t>(limit), std::memory_order_release);
+    }
+
+    std::size_t maxShardLimit() const noexcept {
+        const std::size_t local = shardCtrl_->localMaxShards.load(std::memory_order_relaxed);
+        return local > 0 ? local : segmentedObjectPoolGlobalShardCount();
+    }
 
     struct TlsCache {
         void* slots[kTlsMax]{};
         std::uint32_t count = 0;
-        std::uint64_t epoch = 0;
+        std::uint32_t epoch = 0;
         SegmentedObjectPool* owner = nullptr;
         ~TlsCache() {
-            if (owner && count > 0 &&
-                epoch == owner->clearEpoch_.load(std::memory_order_acquire)) {
+            if (owner && owner->shardCtrl_ && count > 0 &&
+                epoch == owner->shardCtrl_->clearEpoch.load(std::memory_order_acquire)) {
                 owner->flushTlsBatch(*this, count);
             }
         }
@@ -592,45 +825,104 @@ private:
         return id;
     }
 
+    static std::size_t& tlsPreferredShard() noexcept {
+        thread_local std::size_t preferred = 0;
+        return preferred;
+    }
+
     static TlsCache& tlsCache() noexcept {
         thread_local TlsCache cache;
         return cache;
     }
 
+    // Contention-driven lazy shard acquisition:
+    // 1. Try-lock this thread's sticky preferred shard (zero scanning on uncontended hot path).
+    // 2. On contention, probe other active shards with try_lock and migrate sticky affinity.
+    // 3. Only when all active shards are busy (or none exist yet) and active < limit, lazily
+    //    materialize a new Shard.
+    // 4. Once at limit and all shards are busy, block on the preferred shard.
+    LockedShard acquireShardForAlloc() {
+        auto& ctrl = *shardCtrl_;
+        const std::size_t limit = maxShardLimit();
+        std::size_t& preferred = tlsPreferredShard();
+        std::size_t active = ctrl.activeShards.load(std::memory_order_acquire);
+
+        if (active > 0) {
+            const std::size_t span = std::min(active, limit);
+            const std::size_t start = preferred < span ? preferred : (tlsShard() % span);
+            if (auto* s = ctrl.shards[start].load(std::memory_order_acquire); s && s->lock.try_lock()) {
+                preferred = start;
+                return LockedShard(s, start);
+            }
+            for (std::size_t offset = 1; offset < span; ++offset) {
+                const std::size_t idx = (start + offset) % span;
+                if (auto* s = ctrl.shards[idx].load(std::memory_order_acquire); s && s->lock.try_lock()) {
+                    preferred = idx;
+                    return LockedShard(s, idx);
+                }
+            }
+        }
+
+        if (active < limit) {
+            LockGuard gg(ctrl.growLock);
+            active = ctrl.activeShards.load(std::memory_order_acquire);
+            if (active < limit) {
+                Shard* created = new Shard();
+                created->lock.lock();
+                ctrl.shards[active].store(created, std::memory_order_release);
+                ctrl.activeShards.store(
+                    static_cast<std::uint8_t>(active + 1), std::memory_order_release);
+                preferred = active;
+                return LockedShard(created, active);
+            }
+        }
+
+        const std::size_t span = std::min(
+            static_cast<std::size_t>(ctrl.activeShards.load(std::memory_order_acquire)), limit);
+        const std::size_t fallback = preferred < span ? preferred : (tlsShard() % span);
+        Shard* s = ctrl.shards[fallback].load(std::memory_order_acquire);
+        s->lock.lock();
+        preferred = fallback;
+        return LockedShard(s, fallback);
+    }
+
     void refillTlsCache(TlsCache& cache) {
-        const std::size_t shardIdx = tlsShard() & (kShards - 1);
-        auto& shard = shards_[shardIdx];
-        LockGuard sg(shard.lock);
+        auto locked = acquireShardForAlloc();
         while (cache.count < kTlsBatch) {
-            cache.slots[cache.count++] = takeSlotFromShard(shard);
+            cache.slots[cache.count++] = takeSlotFromShard(*locked.shard);
         }
     }
 
     static std::size_t& tlsLastReturnShard() noexcept {
-        thread_local std::size_t last = tlsShard() & (kShards - 1);
+        thread_local std::size_t last = 0;
         return last;
     }
 
     void flushTlsBatch(TlsCache& cache, std::uint32_t n) noexcept {
+        auto& ctrl = *shardCtrl_;
         const std::uint32_t count = std::min(n, cache.count);
         Segment* victimsHead = nullptr;
         std::size_t& hintShard = tlsLastReturnShard();
-        const std::size_t preferred = tlsShard() & (kShards - 1);
+        const std::size_t active = ctrl.activeShards.load(std::memory_order_acquire);
+        const std::size_t prefRaw = tlsPreferredShard();
+        const std::size_t preferred = active > 0 ? (prefRaw < active ? prefRaw : 0) : 0;
         std::uint32_t i = 0;
         while (i < count) {
-            const std::size_t first = hintShard & (kShards - 1);
-            {
-                auto& shard = shards_[first];
-                LockGuard sg(shard.lock);
-                while (i < count) {
-                    void* slot = cache.slots[cache.count - 1];
-                    auto* seg = findSegmentIn(shard.sortedSegments, slot);
-                    if (!seg) break;
-                    --cache.count;
-                    ++i;
-                    if (auto* victim = returnSlotToShard(shard, seg, slot)) {
-                        victim->reclaimNext = victimsHead;
-                        victimsHead = victim;
+            const std::size_t first = (active > 0 && hintShard < active) ? hintShard : preferred;
+            if (active > 0) {
+                if (auto* shard = ctrl.shards[first].load(std::memory_order_acquire);
+                    shard && shard->segmentCount.load(std::memory_order_acquire) > 0) {
+                    LockGuard sg(shard->lock);
+                    while (i < count) {
+                        void* slot = cache.slots[cache.count - 1];
+                        auto* seg = findSegmentIn(shard->sortedSegments, slot);
+                        if (!seg) break;
+                        --cache.count;
+                        ++i;
+                        if (auto* victim = returnSlotToShard(*shard, seg, slot)) {
+                            victim->reclaimNext = victimsHead;
+                            victimsHead = victim;
+                        }
                     }
                 }
             }
@@ -639,22 +931,26 @@ private:
             ++i;
             Segment* victim = nullptr;
             bool returned = false;
-            if (preferred != first) {
-                auto& shard = shards_[preferred];
-                LockGuard sg(shard.lock);
-                if (auto* seg = findSegmentIn(shard.sortedSegments, slot)) {
-                    victim = returnSlotToShard(shard, seg, slot);
-                    hintShard = preferred;
-                    returned = true;
+            if (active > 0 && preferred != first) {
+                if (auto* shard = ctrl.shards[preferred].load(std::memory_order_acquire);
+                    shard && shard->segmentCount.load(std::memory_order_acquire) > 0) {
+                    LockGuard sg(shard->lock);
+                    if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
+                        victim = returnSlotToShard(*shard, seg, slot);
+                        hintShard = preferred;
+                        returned = true;
+                    }
                 }
             }
             if (!returned) {
-                for (std::size_t s = 0; s < kShards; ++s) {
+                const std::size_t upper = ctrl.activeShards.load(std::memory_order_acquire);
+                for (std::size_t s = 0; s < upper; ++s) {
                     if (s == first || s == preferred) continue;
-                    auto& shard = shards_[s];
-                    LockGuard sg(shard.lock);
-                    if (auto* seg = findSegmentIn(shard.sortedSegments, slot)) {
-                        victim = returnSlotToShard(shard, seg, slot);
+                    auto* shard = ctrl.shards[s].load(std::memory_order_acquire);
+                    if (!shard || shard->segmentCount.load(std::memory_order_acquire) == 0) continue;
+                    LockGuard sg(shard->lock);
+                    if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
+                        victim = returnSlotToShard(*shard, seg, slot);
                         hintShard = s;
                         returned = true;
                         break;
@@ -737,30 +1033,33 @@ private:
         if (it != sorted.end() && *it == seg) sorted.erase(it);
     }
 
-    Segment* allocateSegmentLocked(std::vector<Segment*>& sorted, std::size_t& nextPagesHint) {
-        std::size_t nextPages = pages_per_segment_base_;
-        if (!sorted.empty() && growth_factor_ > 1.0) {
+    Segment* allocateSegmentLocked(std::vector<Segment*>& sorted, std::uint32_t& nextPagesHint) {
+        const std::size_t pageSize = segmented_pool_detail::osPageSize();
+        const std::size_t basePages = pages_per_segment_base_;
+        std::size_t nextPages = basePages;
+        if (!sorted.empty() && growth_factor_ > 1.0f) {
             if (nextPagesHint == 0) nextPagesHint = pages_per_segment_base_;
-            double target = static_cast<double>(nextPagesHint) * growth_factor_;
-            std::size_t pages = target >= static_cast<double>(std::numeric_limits<std::size_t>::max())
-                ? std::numeric_limits<std::size_t>::max()
+            double target = static_cast<double>(nextPagesHint) * static_cast<double>(growth_factor_);
+            constexpr double maxU32 = static_cast<double>(std::numeric_limits<std::uint32_t>::max());
+            std::size_t pages = target >= maxU32
+                ? std::numeric_limits<std::uint32_t>::max()
                 : static_cast<std::size_t>(target);
             if (pages < nextPagesHint) pages = nextPagesHint;
-            if (pages < pages_per_segment_base_) pages = pages_per_segment_base_;
-            std::size_t rem = pages % pages_per_segment_base_;
-            if (rem && pages <= std::numeric_limits<std::size_t>::max() - (pages_per_segment_base_ - rem)) {
-                pages += (pages_per_segment_base_ - rem);
+            if (pages < basePages) pages = basePages;
+            std::size_t rem = pages % basePages;
+            if (rem && pages <= std::numeric_limits<std::uint32_t>::max() - (basePages - rem)) {
+                pages += (basePages - rem);
             }
             nextPages = pages;
         }
-        if (nextPages > std::numeric_limits<std::size_t>::max() / page_size_) {
+        if (nextPages > std::numeric_limits<std::size_t>::max() / pageSize) {
             throw std::bad_alloc();
         }
-        const std::size_t seg_bytes = nextPages * page_size_;
-        const auto capacity = static_cast<std::uint32_t>(seg_bytes / slot_size_);
+        const std::size_t seg_bytes = nextPages * pageSize;
+        const auto capacity = static_cast<std::uint32_t>(seg_bytes / kSlotSize);
         Segment* seg = nullptr;
         if (auto* arena = huge_arena_.load(std::memory_order_acquire);
-            arena && alignof(T) <= page_size_) {
+            arena && alignof(T) <= pageSize) {
             auto extent = arena->allocate(seg_bytes);
             seg = new Segment(std::move(extent), capacity, seg_bytes);
         } else {
@@ -781,13 +1080,16 @@ private:
             destroySegment(seg);
             throw;
         }
-        nextPagesHint = nextPages;
+        nextPagesHint = static_cast<std::uint32_t>(nextPages);
         return seg;
     }
 
     void* takeSlotFromShard(Shard& shard) {
         if (!shard.availHead) {
             Segment* seg = allocateSegmentLocked(shard.sortedSegments, shard.nextPagesHint);
+            shard.segmentCount.store(
+                static_cast<std::uint32_t>(shard.sortedSegments.size()),
+                std::memory_order_release);
             linkAvailIn(shard.availHead, *seg);
         }
         Segment& seg = *shard.availHead;
@@ -797,7 +1099,7 @@ private:
             slot = seg.freeHead;
             std::memcpy(&seg.freeHead, slot, sizeof(seg.freeHead));
         } else {
-            slot = seg.data + static_cast<std::size_t>(seg.next_uninit++) * slot_size_;
+            slot = seg.data + static_cast<std::size_t>(seg.next_uninit++) * kSlotSize;
         }
         ++seg.usedCount;
         ++shard.liveCount;
@@ -814,12 +1116,17 @@ private:
         if (wasFull) linkAvailIn(shard.availHead, *seg);
         if (seg->usedCount == 0) {
             linkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, *seg, poolNowMs());
-            if (shard.policy.autoReclaimOnRelease && shard.emptyCount > shard.policy.maxIdleSegments) {
+            const bool autoReclaim = shardCtrl_->autoReclaimEnabled.load(std::memory_order_acquire);
+            const std::uint32_t maxIdle = shardCtrl_->autoReclaimMaxIdle.load(std::memory_order_relaxed);
+            if (autoReclaim && shard.emptyCount > maxIdle) {
                 Segment* victim = shard.emptyHead;
                 if (victim && victim->usedCount == 0) {
                     unlinkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, *victim);
                     unlinkAvailIn(shard.availHead, *victim);
                     removeFromSortedIn(shard.sortedSegments, victim);
+                    shard.segmentCount.store(
+                        static_cast<std::uint32_t>(shard.sortedSegments.size()),
+                        std::memory_order_release);
                     ++shard.reclaimedSegments;
                     shard.reclaimedBytes += victim->storageBytes;
                     return victim;
@@ -850,6 +1157,9 @@ private:
             unlinkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, *seg);
             unlinkAvailIn(shard.availHead, *seg);
             removeFromSortedIn(shard.sortedSegments, seg);
+            shard.segmentCount.store(
+                static_cast<std::uint32_t>(shard.sortedSegments.size()),
+                std::memory_order_release);
             ++shard.reclaimedSegments;
             shard.reclaimedBytes += seg->storageBytes;
             ++result.segments;
@@ -860,33 +1170,39 @@ private:
         }
     }
 
-    void* atomicTakeFromShard(std::size_t shardIdx) {
-        auto& shard = shards_[shardIdx];
-        LockGuard sg(shard.lock);
-        return takeSlotFromShard(shard);
+    void* atomicTakeFromShards() {
+        auto locked = acquireShardForAlloc();
+        return takeSlotFromShard(*locked.shard);
     }
 
     void atomicReturnToShards(void* slot) noexcept {
-        const std::size_t preferred = tlsShard() & (kShards - 1);
+        auto& ctrl = *shardCtrl_;
+        const std::size_t active = ctrl.activeShards.load(std::memory_order_acquire);
+        const std::size_t prefRaw = tlsPreferredShard();
+        const std::size_t preferred = active > 0 ? (prefRaw < active ? prefRaw : 0) : 0;
         Segment* victim = nullptr;
-        {
-            auto& shard = shards_[preferred];
-            LockGuard sg(shard.lock);
-            if (auto* seg = findSegmentIn(shard.sortedSegments, slot)) {
-                victim = returnSlotToShard(shard, seg, slot);
-                if (victim) {
+        if (active > 0) {
+            if (auto* shard = ctrl.shards[preferred].load(std::memory_order_acquire);
+                shard && shard->segmentCount.load(std::memory_order_acquire) > 0) {
+                LockGuard sg(shard->lock);
+                if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
+                    victim = returnSlotToShard(*shard, seg, slot);
+                    if (victim) {
+                        goto done;
+                    }
+                    return;
+                }
+            }
+            const std::size_t upper = ctrl.activeShards.load(std::memory_order_acquire);
+            for (std::size_t s = 0; s < upper; ++s) {
+                if (s == preferred) continue;
+                auto* shard = ctrl.shards[s].load(std::memory_order_acquire);
+                if (!shard || shard->segmentCount.load(std::memory_order_acquire) == 0) continue;
+                LockGuard sg(shard->lock);
+                if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
+                    victim = returnSlotToShard(*shard, seg, slot);
                     goto done;
                 }
-                return;
-            }
-        }
-        for (std::size_t s = 0; s < kShards; ++s) {
-            if (s == preferred) continue;
-            auto& shard = shards_[s];
-            LockGuard sg(shard.lock);
-            if (auto* seg = findSegmentIn(shard.sortedSegments, slot)) {
-                victim = returnSlotToShard(shard, seg, slot);
-                goto done;
             }
         }
         {
@@ -1024,7 +1340,7 @@ private:
             slot = seg.freeHead;
             std::memcpy(&seg.freeHead, slot, sizeof(seg.freeHead));
         } else {
-            slot = seg.data + static_cast<std::size_t>(seg.next_uninit++) * slot_size_;
+            slot = seg.data + static_cast<std::size_t>(seg.next_uninit++) * kSlotSize;
         }
         ++seg.usedCount;
         ++live_count_;
@@ -1058,9 +1374,12 @@ private:
         return nullptr;
     }
 
-    std::size_t compute_min_pages(std::size_t requested) const noexcept {
-        const auto needed = slot_size_ / page_size_ + (slot_size_ % page_size_ != 0);
-        return std::max(needed, requested);
+    static std::uint32_t compute_min_pages(std::size_t requested) noexcept {
+        const std::size_t pageSize = segmented_pool_detail::osPageSize();
+        const auto needed = kSlotSize / pageSize + (kSlotSize % pageSize != 0);
+        const std::size_t pages = std::max(needed, requested);
+        return static_cast<std::uint32_t>(
+            std::min<std::size_t>(pages, std::numeric_limits<std::uint32_t>::max()));
     }
 
     static void* allocateStorage(std::size_t bytes) {
@@ -1077,32 +1396,36 @@ private:
     }
 
     void add_segment_() {
-        std::size_t nextPages = pages_per_segment_base_;
+        const std::size_t pageSize = segmented_pool_detail::osPageSize();
+        const std::size_t basePages = pages_per_segment_base_;
+        std::size_t nextPages = basePages;
         if (!sortedSegments_.empty()) {
-            if (growth_factor_ > 1.0) {
-                double target = static_cast<double>(next_pages_hint_) * growth_factor_;
-                std::size_t pages = target >= static_cast<double>(std::numeric_limits<std::size_t>::max())
-                    ? std::numeric_limits<std::size_t>::max()
+            if (growth_factor_ > 1.0f) {
+                if (next_pages_hint_ == 0) next_pages_hint_ = pages_per_segment_base_;
+                double target = static_cast<double>(next_pages_hint_) * static_cast<double>(growth_factor_);
+                constexpr double maxU32 = static_cast<double>(std::numeric_limits<std::uint32_t>::max());
+                std::size_t pages = target >= maxU32
+                    ? std::numeric_limits<std::uint32_t>::max()
                     : static_cast<std::size_t>(target);
                 if (pages < next_pages_hint_) pages = next_pages_hint_;
-                if (pages < pages_per_segment_base_) pages = pages_per_segment_base_;
-                std::size_t rem = pages % pages_per_segment_base_;
-                if (rem && pages <= std::numeric_limits<std::size_t>::max() - (pages_per_segment_base_ - rem)) {
-                    pages += (pages_per_segment_base_ - rem);
+                if (pages < basePages) pages = basePages;
+                std::size_t rem = pages % basePages;
+                if (rem && pages <= std::numeric_limits<std::uint32_t>::max() - (basePages - rem)) {
+                    pages += (basePages - rem);
                 }
                 nextPages = pages;
             } else {
-                nextPages = pages_per_segment_base_;
+                nextPages = basePages;
             }
         }
-        if (nextPages > std::numeric_limits<std::size_t>::max() / page_size_) {
+        if (nextPages > std::numeric_limits<std::size_t>::max() / pageSize) {
             throw std::bad_alloc();
         }
-        const std::size_t seg_bytes = nextPages * page_size_;
-        const auto capacity = static_cast<std::uint32_t>(seg_bytes / slot_size_);
+        const std::size_t seg_bytes = nextPages * pageSize;
+        const auto capacity = static_cast<std::uint32_t>(seg_bytes / kSlotSize);
         Segment* seg = nullptr;
         if (auto* arena = huge_arena_.load(std::memory_order_acquire);
-            arena && alignof(T) <= page_size_) {
+            arena && alignof(T) <= pageSize) {
             auto extent = arena->allocate(seg_bytes);
             seg = new Segment(std::move(extent), capacity, seg_bytes);
         } else {
@@ -1124,7 +1447,7 @@ private:
             throw;
         }
         linkAvail(*seg);
-        next_pages_hint_ = nextPages;
+        next_pages_hint_ = static_cast<std::uint32_t>(nextPages);
     }
 
     struct TypeConfigState {
@@ -1146,34 +1469,30 @@ private:
     void applyHugePageConfig(bool enabled, HugePageSize size,
                              block_pool_detail::HugePageArena* arena) noexcept {
         LockGuard g(lock_);
-        huge_page_size_ = size;
+        huge_page_size_ = static_cast<std::uint8_t>(size);
         huge_arena_.store(enabled ? arena : nullptr, std::memory_order_release);
     }
 
 private:
-    std::vector<Segment*> sortedSegments_;
+    // Cache line 0 (64 bytes): single-thread hot fields + multi-thread shard control pointer.
     Segment* availHead_ = nullptr;
     Segment* emptyHead_ = nullptr;
     Segment* emptyTail_ = nullptr;
-    std::size_t page_size_ = multi_platforms::os_page_size();
-    std::size_t slot_size_ = 0;
-    std::size_t pages_per_segment_base_ = 0;
-    double growth_factor_ = 1.0;
-    std::size_t next_pages_hint_ = 0;
-    std::uint64_t reclaimed_bytes_ = 0;
+    std::vector<Segment*> sortedSegments_;
+    std::unique_ptr<ShardControl> shardCtrl_;
     std::uint32_t live_count_ = 0;
     std::uint32_t empty_count_ = 0;
-    std::uint32_t reclaimed_segments_ = 0;
-    PoolReclaimPolicy policy_;
-    HugePageSize huge_page_size_ = HugePageSize::MiB2;
-    std::atomic<block_pool_detail::HugePageArena*> huge_arena_{nullptr};
 
-    // Thread-safe lock
+    // Cache line 1 (64 bytes): cold growth/reclaim/config metadata.
+    std::atomic<block_pool_detail::HugePageArena*> huge_arena_{nullptr};
+    std::uint64_t reclaimed_bytes_ = 0;
+    PoolReclaimPolicy policy_;
+    std::uint32_t pages_per_segment_base_ = 0;
+    std::uint32_t next_pages_hint_ = 0;
+    float growth_factor_ = 1.0f;
+    std::uint32_t reclaimed_segments_ = 0;
+    std::uint8_t huge_page_size_ = static_cast<std::uint8_t>(HugePageSize::MiB2);
     mutable SpinLock lock_;
-    std::atomic<std::uint64_t> clearEpoch_{0};
-    std::atomic<std::size_t> reclaimCursor_{0};
-    std::array<Shard, kShards> shards_{};
-    bool useTlsCache_ = false;
 };
 
 // ----------------------------
