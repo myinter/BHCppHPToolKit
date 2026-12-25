@@ -33,6 +33,20 @@ public:
     using size_type = std::size_t;
 
 private:
+    template <typename H, typename E, typename = void>
+    struct has_transparent_lookup : std::false_type {};
+
+    template <typename H, typename E>
+    struct has_transparent_lookup<
+        H, E, std::void_t<typename H::is_transparent, typename E::is_transparent>>
+        : std::true_type {};
+
+    template <typename LookupKey>
+    static constexpr bool is_transparent_lookup_v =
+        !std::is_same_v<std::decay_t<LookupKey>, key_type> &&
+        has_transparent_lookup<Hash, KeyEqual>::value;
+
+private:
     struct Entry {
         enum State : uint8_t {
             Empty = 0,
@@ -341,7 +355,11 @@ public:
         }
 
         const bool reusingErased = (slot->state == Entry::Erased);
-        construct_entry(slot, hashValue, value_type(key, mapped_type(std::forward<Args>(args)...)));
+        // Construct the pair directly in its Entry slot so const key_type never goes
+        // through an extra temporary pair move (which would copy string keys).
+        new (slot->value_ptr()) value_type(key, mapped_type(std::forward<Args>(args)...));
+        slot->hash = hashValue;
+        slot->state = Entry::Occupied;
         ++_size;
         if (reusingErased && _erasedCount > 0) {
             --_erasedCount;
@@ -360,7 +378,9 @@ public:
         }
 
         const bool reusingErased = (slot->state == Entry::Erased);
-        construct_entry(slot, hashValue, value_type(std::move(key), mapped_type(std::forward<Args>(args)...)));
+        new (slot->value_ptr()) value_type(std::move(key), mapped_type(std::forward<Args>(args)...));
+        slot->hash = hashValue;
+        slot->state = Entry::Occupied;
         ++_size;
         if (reusingErased && _erasedCount > 0) {
             --_erasedCount;
@@ -386,12 +406,48 @@ public:
         return index == _bucketCount ? cend() : const_iterator(this, index);
     }
 
+    template <typename LookupKey,
+              std::enable_if_t<is_transparent_lookup_v<LookupKey>, int> = 0>
+    iterator find(const LookupKey& key) noexcept {
+        const size_type index = find_existing_index_transparent(key);
+        return index == _bucketCount ? end() : iterator(this, index);
+    }
+
+    template <typename LookupKey,
+              std::enable_if_t<is_transparent_lookup_v<LookupKey>, int> = 0>
+    const_iterator find(const LookupKey& key) const noexcept {
+        const size_type index = find_existing_index_transparent(key);
+        return index == _bucketCount ? cend() : const_iterator(this, index);
+    }
+
     bool contains(const key_type& key) const noexcept {
         return find_existing_index(key) != _bucketCount;
     }
 
+    template <typename LookupKey,
+              std::enable_if_t<is_transparent_lookup_v<LookupKey>, int> = 0>
+    bool contains(const LookupKey& key) const noexcept {
+        return find_existing_index_transparent(key) != _bucketCount;
+    }
+
     size_type erase(const key_type& key) {
         const size_type index = find_existing_index(key);
+        if (index == _bucketCount) {
+            return 0;
+        }
+
+        destroy_entry(_entries + index);
+        _entries[index].state = Entry::Erased;
+        _entries[index].hash = 0;
+        --_size;
+        ++_erasedCount;
+        return 1;
+    }
+
+    template <typename LookupKey,
+              std::enable_if_t<is_transparent_lookup_v<LookupKey>, int> = 0>
+    size_type erase(const LookupKey& key) {
+        const size_type index = find_existing_index_transparent(key);
         if (index == _bucketCount) {
             return 0;
         }
@@ -427,6 +483,22 @@ public:
         }
         _size = 0;
         _erasedCount = 0;
+    }
+
+    // O(1) exchange of storage/state; used by clients that swap a map out under a lock
+    // before destroying connections without holding the lock.
+    void swap(PooledHashMap& other) noexcept {
+        if (this == &other) return;
+        using std::swap;
+        swap(_pool, other._pool);
+        swap(_storage, other._storage);
+        swap(_entries, other._entries);
+        swap(_bucketCount, other._bucketCount);
+        swap(_size, other._size);
+        swap(_erasedCount, other._erasedCount);
+        swap(_hasher, other._hasher);
+        swap(_equal, other._equal);
+        swap(_maxLoadFactor, other._maxLoadFactor);
     }
 
     void reserve(size_type count) {
@@ -665,6 +737,33 @@ private:
         return _bucketCount;
     }
 
+    // Heterogeneous lookup uses the same stored entry hash/probe path, but hashes and
+    // compares the caller's view key directly (no temporary key_type construction).
+    // 透明查找：直接对调用方传入的视图键做哈希/比较，避免构造临时 key_type（如 std::string）。
+    template <typename LookupKey>
+    size_type find_existing_index_transparent(const LookupKey& key) const noexcept {
+        if (_bucketCount == 0) {
+            return 0;
+        }
+
+        const size_type hashValue = _hasher(key);
+        size_type index = hashValue & (_bucketCount - 1);
+
+        for (size_type probe = 0; probe < _bucketCount; ++probe) {
+            const Entry& entry = _entries[index];
+            if (entry.state == Entry::Empty) {
+                return _bucketCount;
+            }
+            if (entry.state == Entry::Occupied && entry.hash == hashValue &&
+                _equal(entry.value_ptr()->first, key)) {
+                return index;
+            }
+            index = (index + 1) & (_bucketCount - 1);
+        }
+
+        return _bucketCount;
+    }
+
     Entry* find_slot_for_insert(const key_type& key, size_type hashValue, size_type& foundIndex) noexcept {
         size_type index = hashValue & (_bucketCount - 1);
         Entry* firstErased = nullptr;
@@ -696,7 +795,6 @@ private:
         return firstErased;
     }
 
-private:
     BlockMemPool* _pool = nullptr;
     BlockMemPool::ByteBlock _storage;
     Entry* _entries = nullptr;

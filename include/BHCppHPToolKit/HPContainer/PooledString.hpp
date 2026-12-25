@@ -4,6 +4,7 @@
 #include "../Memory/BlockMemPool.hpp"
 
 #include <charconv>
+#include <functional>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -16,8 +17,8 @@
 #include <utility>
 
 // Byte string with value semantics and tagged-pointer SSO (small string optimization).
-// Reuses the slimmed 16B Block<char> handle for up to 14 inline bytes (+ NUL)
-// before allocating from the backing BlockMemPool. sizeof(PooledString) == 24 bytes on 64-bit.
+// Reuses the 24B Block<char> handle (cached direct data pointer) for up to 22 inline bytes (+ NUL)
+// before allocating from the backing BlockMemPool. sizeof(PooledString) == 32 bytes on 64-bit.
 class PooledString {
     static_assert(alignof(BlockMemPool) >= 2, "BlockMemPool alignment must leave tag bit 0 free");
 
@@ -120,7 +121,14 @@ public:
         return isInline() ? kInlineCapacity : (storage_.block.capacity() - 1);
     }
     bool empty() const noexcept { return size() == 0; }
-    std::string_view view() const noexcept { return {data(), size()}; }
+    // Single inline-bit check for both data and size (hot path for hashing/equality).
+    std::string_view view() const noexcept {
+        if (isInline()) {
+            return std::string_view(storage_.sso.data, static_cast<size_type>(storage_.sso.len));
+        }
+        const auto* block = &storage_.block;
+        return std::string_view(reinterpret_cast<const char*>(block->data()), block->byte_size());
+    }
     operator std::string_view() const noexcept { return view(); }
     char operator[](size_type i) const noexcept { return data()[i]; }
     char& operator[](size_type i) noexcept { return data()[i]; }
@@ -422,4 +430,40 @@ private:
 
     std::uintptr_t poolTag_;
     Storage storage_;
+};
+
+// Transparent hash/equality helpers for string-like keys (std::string, PooledString,
+// std::string_view, C strings). Pair them with PooledHashMap's heterogeneous lookup
+// so find/contains/erase never construct a temporary owning key.
+struct PooledStringHash {
+    using is_transparent = void;
+
+    std::size_t operator()(std::string_view text) const noexcept {
+        return std::hash<std::string_view>{}(text);
+    }
+    std::size_t operator()(const PooledString& text) const noexcept {
+        return operator()(text.view());
+    }
+};
+
+struct PooledStringEqual {
+    using is_transparent = void;
+
+    bool operator()(std::string_view left, std::string_view right) const noexcept {
+        return left == right;
+    }
+    bool operator()(const PooledString& left, const PooledString& right) const noexcept {
+        const auto lv = left.view();
+        const auto rv = right.view();
+        return lv.size() == rv.size() &&
+               (lv.empty() || std::memcmp(lv.data(), rv.data(), lv.size()) == 0);
+    }
+    bool operator()(const PooledString& left, std::string_view right) const noexcept {
+        const auto lv = left.view();
+        return lv.size() == right.size() &&
+               (lv.empty() || std::memcmp(lv.data(), right.data(), lv.size()) == 0);
+    }
+    bool operator()(std::string_view left, const PooledString& right) const noexcept {
+        return (*this)(right, left);
+    }
 };

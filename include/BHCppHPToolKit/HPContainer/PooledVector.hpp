@@ -4,7 +4,7 @@
  * PooledVector.hpp
  *
  * 基于 BlockMemPool 的动态数组容器，接口风格参考 std::vector。
- * 配合瘦身后的 16B Block 句柄 + tagged-pointer 小对象内联存储（SBO），sizeof(PooledVector<T>) == 32B。
+ * 配合 24B Block 句柄（缓存直接地址）+ tagged-pointer 小对象内联存储（SBO），sizeof(PooledVector<T>) == 40B。
  */
 
 #pragma once
@@ -30,9 +30,9 @@ class PooledVector {
     static constexpr std::uintptr_t kInlineBit = 1;
 
     struct HeapStorage {
-        BlockMemPool::ByteBlock storage;  // 16B (derives data & capacity from Segment)
+        BlockMemPool::ByteBlock storage;  // 24B (cached data pointer + Segment metadata)
         std::size_t size = 0;             // 8B
-    };                                    // 24B total
+    };                                    // 32B total
 
     static constexpr bool kCanInline =
         (alignof(T) <= alignof(std::uintptr_t)) &&

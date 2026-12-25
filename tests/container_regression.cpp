@@ -5,10 +5,12 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace {
+BlockMemPool& poolGlobal() { return BlockMemPool::global(); }
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -282,11 +284,11 @@ void objectPoolReclaim() {
 
 void taggedInlineStringAndVector() {
     // Verify slimmed Block handle and container sizes.
-    static_assert(sizeof(BlockMemPool::ByteBlock) == 16, "BlockMemPool::ByteBlock should be 16B");
-    static_assert(sizeof(PooledString) == 24, "PooledString should be 24B");
-    static_assert(sizeof(PooledVector<int>) == 32, "PooledVector<int> should be 32B");
-    static_assert(PooledString::kInlineCapacity == 14, "PooledString SSO should be 14B");
-    static_assert(PooledVector<int>::kInlineCapacity == 5, "PooledVector<int> SBO should be 5 ints");
+    static_assert(sizeof(BlockMemPool::ByteBlock) == 24, "BlockMemPool::ByteBlock should be 24B");
+    static_assert(sizeof(PooledString) == 32, "PooledString should be 32B");
+    static_assert(sizeof(PooledVector<int>) == 40, "PooledVector<int> should be 40B");
+    static_assert(PooledString::kInlineCapacity == 22, "PooledString SSO should be 22B");
+    static_assert(PooledVector<int>::kInlineCapacity == 7, "PooledVector<int> SBO should be 7 ints");
 
     // 1. PooledString inline storage (zero pool allocation).
     BlockMemPool pool;
@@ -442,6 +444,136 @@ void stringNumericConversions() {
 }
 }
 
+
+void transparentStringLookup() {
+    struct StringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view text) const noexcept {
+            return std::hash<std::string_view>{}(text);
+        }
+    };
+
+    BlockMemPool pool(64, 4096, 1, false);
+    PooledHashMap<PooledString, int, StringHash, std::equal_to<>> map(pool);
+    map.try_emplace(PooledString("alpha", pool), 1);
+    map.try_emplace(PooledString("a-very-long-key-that-exceeds-sso", pool), 2);
+    check(map.find(std::string_view("alpha")) != map.end(), "transparent PooledString find");
+    check(map.find(std::string_view("a-very-long-key-that-exceeds-sso")) != map.end(),
+          "transparent PooledString long find");
+    check(map.find(std::string_view("missing")) == map.end(), "transparent PooledString miss");
+    check(map.contains(std::string_view("alpha")), "transparent PooledString contains");
+    check(map.erase(std::string_view("alpha")) == 1, "transparent PooledString erase");
+    check(!map.contains(std::string_view("alpha")), "transparent PooledString erased");
+    map.clear();
+    check(map.size() == 0, "transparent PooledString clear");
+
+    PooledHashMap<std::string, int, StringHash, std::equal_to<>> textMap{BlockMemPool::global()};
+    textMap.emplace("https://example.com:443", 7);
+    check(textMap.find(std::string_view("https://example.com:443")) != textMap.end(),
+          "transparent std::string find");
+    check(textMap.contains(std::string_view("https://example.com:443")),
+          "transparent std::string contains");
+    check(textMap.erase(std::string_view("https://example.com:443")) == 1,
+          "transparent std::string erase");
+}
+
+
+struct TrackingKey {
+    std::string value;
+    static inline int copies = 0;
+    explicit TrackingKey(std::string_view v) : value(v) {}
+    TrackingKey(const TrackingKey& other) : value(other.value) { ++copies; }
+    TrackingKey(TrackingKey&& other) noexcept : value(std::move(other.value)) {}
+    TrackingKey& operator=(const TrackingKey&) = default;
+    TrackingKey& operator=(TrackingKey&&) noexcept = default;
+    operator std::string_view() const noexcept { return value; }
+};
+struct TrackingHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const noexcept {
+        return PooledStringHash{}(text);
+    }
+};
+struct TrackingEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view left, std::string_view right) const noexcept {
+        return left == right;
+    }
+};
+
+void transparentLookupAdvanced() {
+    // 1) std::string and PooledString keys answer string_view / std::string / literal lookups.
+    PooledHashMap<PooledString, int, PooledStringHash, PooledStringEqual> pooled(poolGlobal());
+    const std::string longKey = "https://service-very-long-host-name.example.com:443";
+    pooled.try_emplace(PooledString("short", poolGlobal()), 1);
+    pooled.try_emplace(PooledString(longKey, poolGlobal()), 2);
+    check(pooled.find(std::string_view("short")) != pooled.end(), "pooled string_view find");
+    check(pooled.find(std::string("short")) != pooled.end(), "pooled std::string find");
+    check(pooled.find("short") != pooled.end(), "pooled literal find");
+    check(pooled.find(std::string_view(longKey)) != pooled.end(), "pooled long string_view find");
+    check(pooled.find(longKey) != pooled.end(), "pooled long std::string find");
+    check(!pooled.contains(std::string_view("not-there")), "pooled transparent miss");
+    check(pooled.erase(std::string_view("short")) == 1, "pooled transparent erase string_view");
+    check(pooled.erase(longKey) == 1, "pooled transparent erase std::string");
+
+    // 2) Transparent lookup must not construct/copy key_type at all.
+    PooledHashMap<TrackingKey, int, TrackingHash, TrackingEqual> tracked(poolGlobal());
+    TrackingKey::copies = 0;
+    tracked.try_emplace(TrackingKey("payload"), 7);
+    check(TrackingKey::copies == 0, "rvalue try_emplace copied key");
+    TrackingKey::copies = 0;
+    check(tracked.find(std::string_view("payload")) != tracked.end(), "tracking string_view find");
+    check(tracked.find(std::string("payload")) != tracked.end(), "tracking std::string find");
+    check(TrackingKey::copies == 0, "transparent lookup copied key");
+    check(tracked.contains(std::string("payload")), "tracking contains");
+    check(tracked.erase(std::string("payload")) == 1 && TrackingKey::copies == 0,
+          "transparent erase copied key");
+
+    // 3) Move-only mapped values survive rehash and transparent lookup (Router-like usage).
+    PooledHashMap<std::string, std::unique_ptr<int>, PooledStringHash, PooledStringEqual> moveMap(poolGlobal());
+    for (int i = 0; i < 48; ++i) {
+        moveMap.try_emplace(std::string("segment-") + std::to_string(i), std::make_unique<int>(i));
+    }
+    check(moveMap.size() == 48, "move-only map size");
+    auto hit = moveMap.find(std::string_view("segment-37"));
+    check(hit != moveMap.end() && hit->second && *hit->second == 37, "move-only transparent find after rehash");
+    check(moveMap.erase(std::string_view("segment-3")) == 1, "move-only transparent erase");
+    check(!moveMap.contains(std::string_view("segment-3")), "move-only erased missing");
+
+    // 4) O(1) swap keeps both maps usable (client close() swaps under mutex).
+    PooledHashMap<std::string, int, PooledStringHash, PooledStringEqual> left(poolGlobal());
+    PooledHashMap<std::string, int, PooledStringHash, PooledStringEqual> right(poolGlobal());
+    left.try_emplace("left", 1);
+    right.try_emplace("right", 2);
+    left.swap(right);
+    check(left.contains(std::string_view("right")) && right.contains(std::string_view("left")),
+          "PooledHashMap swap contents");
+
+    // 4b) Binary keys with embedded NULs (QUIC connection IDs are 16 raw bytes).
+    const char rawCid[16] = {'0','1','2','3','4','5','6','7','8','9','\0','a','b','c','d','e'};
+    const std::string cid(rawCid, 16);
+    std::string otherCid = cid;
+    otherCid[15] = 'f';
+    PooledHashMap<PooledString, int, PooledStringHash, PooledStringEqual> cidMap(poolGlobal());
+    cidMap.try_emplace(PooledString(cid, poolGlobal()), 9);
+    check(cidMap.find(std::string_view(cid)) != cidMap.end(), "embedded NUL string_view find");
+    check(cidMap.find(cid) != cidMap.end(), "embedded NUL std::string find");
+    check(cidMap.find(std::string_view(otherCid)) == cidMap.end(),
+          "embedded NUL mismatch not detected");
+
+    // 5) Iterator erase keeps iteration valid for remaining elements.
+    int sum = 0;
+    for (auto it = moveMap.begin(); it != moveMap.end();) {
+        if ((*it->second) % 2 == 0) {
+            it = moveMap.erase(it);
+        } else {
+            sum += *it->second;
+            ++it;
+        }
+    }
+    check(sum > 0 && moveMap.size() == 23, "iterator erase parity");
+}
+
 int main() try {
     rehashRollback<PooledString>();
     check(Key::live == 0, "string map key leak");
@@ -458,6 +590,8 @@ int main() try {
     objectPoolReclaim();
     taggedInlineStringAndVector();
     stringNumericConversions();
+    transparentStringLookup();
+    transparentLookupAdvanced();
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

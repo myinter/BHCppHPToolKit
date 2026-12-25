@@ -54,8 +54,6 @@ struct CPUCoreInfo {
 
 namespace detail {
 
-inline thread_local int gBoundCpuIndex = -1;
-
 inline bool readTextFile(const std::string& path, std::string& output) {
     std::ifstream file(path.c_str(), std::ios::in);
     if (!file.is_open()) {
@@ -211,6 +209,12 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
         logicalCount = detected > 0 ? static_cast<unsigned int>(detected) : 1;
     }
 
+    // Online IDs can have holes. Keep the lookup table indexed by the OS ID.
+    std::string online;
+    if (readTextFile("/sys/devices/system/cpu/online", online)) {
+        for (auto id : parseCPUIndexList(online))
+            logicalCount = std::max(logicalCount, id + 1u);
+    }
     infos.resize(logicalCount);
     std::vector<unsigned int> maxFreq(logicalCount, 0);
     std::vector<bool> primaryThread(logicalCount, true);
@@ -440,22 +444,22 @@ inline bool bindThreadToCPU(std::thread &t, unsigned int cpuIndex) {
 
 // 将当前线程绑定到某个CPU核心 / Bind the current thread to a specific CPU core
 inline bool bindCurrentThreadToCPU(unsigned int cpuIndex) {
-    detail::gBoundCpuIndex = static_cast<int>(cpuIndex);
 #ifdef _WIN32
     if (cpuIndex >= sizeof(DWORD_PTR) * 8) return false;
-    DWORD_PTR mask = static_cast<DWORD_PTR>(1) << cpuIndex;
-    return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
+    if (!SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1) << cpuIndex))
+        return false;
 #elif defined(__linux__)
     if (cpuIndex >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(cpuIndex, &cpuset);
-    return pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset) == 0;
+    if (pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset) != 0)
+        return false;
 #elif defined(__APPLE__)
-    thread_port_t machThreadPort = pthread_mach_thread_np(pthread_self());
+    // A Mach affinity tag is a hint, never a verified logical CPU ID.
     thread_affinity_policy_data_t policy;
     policy.affinity_tag = static_cast<integer_t>(cpuIndex + 1);
-    return thread_policy_set(machThreadPort,
+    return thread_policy_set(pthread_mach_thread_np(pthread_self()),
                              THREAD_AFFINITY_POLICY,
                              reinterpret_cast<thread_policy_t>(&policy),
                              THREAD_AFFINITY_POLICY_COUNT) == KERN_SUCCESS;
@@ -463,17 +467,16 @@ inline bool bindCurrentThreadToCPU(unsigned int cpuIndex) {
     (void)cpuIndex;
     return false;
 #endif
+    return true;
 }
 
 inline int getCurrentCPUIndex() noexcept {
 #if defined(__linux__)
-    const int cpu = ::sched_getcpu();
-    if (cpu >= 0) return cpu;
-    return detail::gBoundCpuIndex;
+    return ::sched_getcpu();
 #elif defined(_WIN32)
     return static_cast<int>(::GetCurrentProcessorNumber());
 #else
-    return detail::gBoundCpuIndex;
+    return -1;
 #endif
 }
 
