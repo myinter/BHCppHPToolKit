@@ -111,6 +111,14 @@ public:
         buf[count] = '\0';
     }
 
+    // Grow without zero-filling the newly exposed bytes; the caller must write
+    // every byte up to the resulting size before exposing the string.
+    void resizeForOverwrite(size_type count) {
+        reserve(count);
+        setSize(count);
+        data()[count] = '\0';
+    }
+
     const BlockMemPool& memoryPool() const noexcept { return *pool(); }
 
     const char* c_str() const noexcept { return data(); }
