@@ -525,6 +525,7 @@ public:
                             }
                             unlinkEmpty(*bucket, *seg);
                             unlinkAvailable(*seg);
+                            removeCandidate(*bucket, *seg);
                             unlinkFromBucketHead(*bucket, *seg);
                             --bucket->segmentCount;
                             ++bucket->reclaimedSegments;
@@ -536,32 +537,32 @@ public:
                             seg = next;
                         }
                     } else {
-                        std::uint32_t emptySeen = 0;
-                        auto** link = &bucket->head;
-                        while (auto* seg = *link) {
-                            if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
+                        // Walk the FIFO empty-segment queue (oldest first) instead
+                        // of scanning every segment in the bucket under the write lock.
+                        Segment* seg = bucket->emptyHead;
+                        while (seg && bucket->emptyCount > policy.keepIdleSegments) {
+                            if (policy.maxReclaimPerCall > 0 &&
+                                result.segments >= policy.maxReclaimPerCall) {
                                 break;
                             }
+                            Segment* next = seg->emptyNext;
                             if (seg->usedCount.load(std::memory_order_acquire) != 0) {
-                                link = &seg->next;
+                                // Re-acquired by a concurrent allocator; the
+                                // allocator will unlink it, but clean up now too.
+                                unlinkEmpty(*bucket, *seg);
+                                seg = next;
                                 continue;
                             }
-                            std::uint64_t emptiedAt = seg->becameEmptyMs.load(std::memory_order_acquire);
-                            if (emptiedAt == 0) {
-                                emptiedAt = nowMs;
-                                seg->becameEmptyMs.store(emptiedAt, std::memory_order_relaxed);
-                            }
-                            ++emptySeen;
-                            if (emptySeen <= policy.keepIdleSegments) {
-                                link = &seg->next;
-                                continue;
-                            }
+                            const std::uint64_t emptiedAt =
+                                seg->becameEmptyMs.load(std::memory_order_relaxed);
                             if (policy.idleCooldownMs > 0 &&
-                                (nowMs < emptiedAt || nowMs - emptiedAt < policy.idleCooldownMs)) {
-                                link = &seg->next;
-                                continue;
+                                (nowMs < emptiedAt ||
+                                 nowMs - emptiedAt < policy.idleCooldownMs)) {
+                                break;
                             }
-                            *link = seg->next;
+                            unlinkEmpty(*bucket, *seg);
+                            removeCandidate(*bucket, *seg);
+                            unlinkFromBucketHead(*bucket, *seg);
                             if (bucket->hint.load(std::memory_order_relaxed) == seg) {
                                 bucket->hint.store(nullptr, std::memory_order_relaxed);
                             }
@@ -570,13 +571,11 @@ public:
                             bucket->reclaimedBytes += seg->storageSize;
                             ++result.segments;
                             result.bytes += seg->storageSize;
-                            --emptySeen;
                             seg->next = toDeleteHead;
                             toDeleteHead = seg;
+                            seg = next;
                         }
-                        if (policy.maxReclaimPerCall == 0 || result.segments < policy.maxReclaimPerCall) {
-                            bucket->emptyApprox.store(emptySeen, std::memory_order_relaxed);
-                        }
+                        bucket->emptyApprox.store(bucket->emptyCount, std::memory_order_relaxed);
                     }
                 }
             }
@@ -605,10 +604,13 @@ public:
                     CatalogGuard bucketWrite(bucket->lock, true, synchronized_);
                     auto** link = &bucket->head;
                     while (auto* segment = *link) {
-                        const bool idle = segment->usedCount.load(std::memory_order_acquire) == 0;
+                        const bool idle =
+                            segment->usedCount.load(std::memory_order_acquire) == 0 &&
+                            segment->inEmptyList;
                         if (idle) {
                             if (segment->inEmptyList) unlinkEmpty(*bucket, *segment);
-                            if (!synchronized_) unlinkAvailable(*segment);
+                            if (segment->availableLink != nullptr) unlinkAvailable(*segment);
+                            removeCandidate(*bucket, *segment);
                             if (bucket->hint.load(std::memory_order_relaxed) == segment) {
                                 bucket->hint.store(nullptr, std::memory_order_relaxed);
                             }
@@ -760,11 +762,15 @@ private:
             : blockSize(size),
               numaNode(node),
               maxIdleSegments(maxIdle),
-              autoReclaimOnRelease(autoReclaim) {}
+              autoReclaimOnRelease(autoReclaim) {
+            for (auto& slot : candidates) slot.store(nullptr, std::memory_order_relaxed);
+        }
 
+        static constexpr std::size_t kCandidateSlots = 8;
         RWSmartLock lock;
         Segment* head = nullptr;
         Segment* available = nullptr;
+        std::array<std::atomic<Segment*>, kCandidateSlots> candidates{};
         Segment* emptyHead = nullptr;
         Segment* emptyTail = nullptr;
         std::atomic<Segment*> hint{nullptr};
@@ -792,6 +798,32 @@ private:
 
     static std::size_t normalizeMaxBlockSize(std::size_t bytes, std::size_t minimum) {
         return std::size_t{1} << sizeClass(std::max(bytes, minimum));
+    }
+
+    // Lock-free candidate index for synchronized buckets: segment pointers are
+    // published/cleared with atomics; callers only inspect them under the bucket
+    // read lock (deletion is under the write lock and clears candidates first).
+    static void publishCandidate(Bucket& bucket, Segment& segment) noexcept {
+        for (auto& slot : bucket.candidates) {
+            Segment* cur = slot.load(std::memory_order_relaxed);
+            if (cur == &segment) return;
+            if (cur == nullptr &&
+                slot.compare_exchange_strong(cur, &segment,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed)) {
+                return;
+            }
+            if (cur == &segment) return;
+        }
+    }
+
+    static void removeCandidate(Bucket& bucket, Segment& segment) noexcept {
+        for (auto& slot : bucket.candidates) {
+            Segment* expected = &segment;
+            slot.compare_exchange_strong(expected, nullptr,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_relaxed);
+        }
     }
 
     static void linkAvailable(Bucket& bucket, Segment& segment) noexcept {
@@ -962,25 +994,49 @@ private:
 
     ByteBlock allocateFromBucket(Bucket& bucket, std::size_t bytes, bool zeroInitialize) {
         std::size_t slot = 0;
-        Segment* segment;
+        Segment* segment = nullptr;
+        bool wasEmpty = false;
+        bool createdUnderLock = false;
         {
             CatalogGuard read(bucket.lock, false, synchronized_);
-            segment = findSlot(bucket, slot);
+            segment = findSlot(bucket, slot, wasEmpty);
         }
 
         if (!segment) {
             CatalogGuard write(bucket.lock, true, synchronized_);
-            segment = findSlot(bucket, slot);
+            segment = findSlot(bucket, slot, wasEmpty);
             if (!segment) {
                 segment = createSegment(bucket.blockSize, bucket.numaNode);
                 segment->bucket = &bucket;
                 segment->next = bucket.head;
                 bucket.head = segment;
                 ++bucket.segmentCount;
-                if (!tryAcquireSlot(*segment, slot)) {
+                publishCandidate(bucket, *segment);
+                bool newEmpty = false;
+                if (!tryAcquireSlot(*segment, slot, newEmpty)) {
+                    removeCandidate(bucket, *segment);
+                    unlinkFromBucketHead(bucket, *segment);
+                    --bucket.segmentCount;
+                    delete segment;
                     throw std::runtime_error("BlockMemPool failed to acquire a new slot");
                 }
+                wasEmpty = false;
                 bucket.hint.store(segment, std::memory_order_relaxed);
+                createdUnderLock = true;
+            }
+        }
+
+        // An empty segment may have been linked into the reclaim queue; remove
+        // it lazily once an allocator successfully acquires its first slot.
+        if (wasEmpty && !createdUnderLock) {
+            // inEmptyList is guarded by the bucket write lock; never read it
+            // unlocked (a stale read could skip unlinking and let clear() delete
+            // an empty-list segment after a later release).
+            CatalogGuard write(bucket.lock, true, synchronized_);
+            if (segment->inEmptyList && segment->usedCount.load(std::memory_order_acquire) != 0) {
+                unlinkEmpty(bucket, *segment);
+                const auto approx = bucket.emptyApprox.load(std::memory_order_relaxed);
+                if (approx > 0) bucket.emptyApprox.fetch_sub(1, std::memory_order_relaxed);
             }
         }
 
@@ -995,22 +1051,57 @@ private:
         return id;
     }
 
-    static Segment* findSlot(Bucket& bucket, std::size_t& slot) noexcept {
+    // Scans the bucket's lock-free non-full candidate index, falling back to the
+    // bucket segment chain if all candidate slots are occupied/stale. Called
+    // with bucket.lock held (read or write) so deletion is excluded.
+    static Segment* findSlot(Bucket& bucket, std::size_t& slot, bool& wasEmpty) noexcept {
+        auto clearIfFull = [&](std::atomic<Segment*>& candidate, Segment* s) {
+            if (s && s->usedCount.load(std::memory_order_acquire) >= s->capacity) {
+                Segment* expected = s;
+                candidate.compare_exchange_strong(expected, nullptr,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed);
+            }
+        };
         if (auto* hinted = bucket.hint.load(std::memory_order_relaxed)) {
-            if (tryAcquireSlot(*hinted, slot)) return hinted;
+            if (tryAcquireSlot(*hinted, slot, wasEmpty)) {
+                if (bucket.hint.load(std::memory_order_relaxed) == hinted &&
+                    hinted->usedCount.load(std::memory_order_acquire) >= hinted->capacity) {
+                    bucket.hint.store(nullptr, std::memory_order_relaxed);
+                }
+                return hinted;
+            }
+            if (hinted->usedCount.load(std::memory_order_acquire) >= hinted->capacity) {
+                bucket.hint.compare_exchange_strong(hinted, nullptr,
+                                                    std::memory_order_relaxed);
+            }
+        }
+        for (auto& candidate : bucket.candidates) {
+            Segment* s = candidate.load(std::memory_order_acquire);
+            if (!s) continue;
+            if (tryAcquireSlot(*s, slot, wasEmpty)) {
+                if (bucket.hint.load(std::memory_order_relaxed) != s) {
+                    bucket.hint.store(s, std::memory_order_relaxed);
+                }
+                clearIfFull(candidate, s);
+                return s;
+            }
+            clearIfFull(candidate, s);
         }
         for (auto* segment = bucket.head; segment; segment = segment->next) {
-            if (tryAcquireSlot(*segment, slot)) {
+            if (tryAcquireSlot(*segment, slot, wasEmpty)) {
                 if (bucket.hint.load(std::memory_order_relaxed) != segment) {
                     bucket.hint.store(segment, std::memory_order_relaxed);
                 }
+                publishCandidate(bucket, *segment);
                 return segment;
             }
         }
         return nullptr;
     }
 
-    static bool tryAcquireSlot(Segment& segment, std::size_t& slotIndex) noexcept {
+    static bool tryAcquireSlot(Segment& segment, std::size_t& slotIndex,
+                               bool& wasEmpty) noexcept {
         if (segment.usedCount.load(std::memory_order_relaxed) >= segment.capacity) {
             return false;
         }
@@ -1032,6 +1123,7 @@ private:
                         word, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                     segment.refCounts[candidateIndex].store(1, std::memory_order_release);
                     if (segment.usedCount.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                        wasEmpty = true;
                         segment.becameEmptyMs.store(0, std::memory_order_relaxed);
                         if (segment.bucket) {
                             auto prev = segment.bucket->emptyApprox.load(std::memory_order_relaxed);
@@ -1052,70 +1144,62 @@ private:
         const std::size_t bitIndex = slotIndex % 64;
         const uint64_t mask = uint64_t(1) << bitIndex;
         Bucket* bucketPtr = segment.bucket;
-        if (bucketPtr) {
-            const bool wasFull =
-                segment.usedCount.load(std::memory_order_relaxed) >= segment.capacity;
-            if (wasFull || bucketPtr->hint.load(std::memory_order_relaxed) == nullptr) {
-                bucketPtr->hint.store(&segment, std::memory_order_relaxed);
-            }
+        if (bucketPtr && bucketPtr->hint.load(std::memory_order_relaxed) == nullptr) {
+            bucketPtr->hint.store(&segment, std::memory_order_relaxed);
         }
         segment.refCounts[slotIndex].store(0, std::memory_order_release);
         segment.bitmap[wordIndex].fetch_and(~mask, std::memory_order_release);
         const std::uint32_t prev = segment.usedCount.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 0 || !bucketPtr) {
+            return;
+        }
         const bool becameEmpty = (prev == 1);
-        // Never dereference `segment` after fetch_sub drops usedCount!
-        // Walk `bucket->head` under `bucket->lock` (write) so every inspected Segment* is guaranteed alive.
-        if (becameEmpty && bucketPtr) {
-            const std::uint32_t approxEmpty =
-                bucketPtr->emptyApprox.fetch_add(1, std::memory_order_relaxed) + 1;
-            const std::uint32_t maxIdle =
-                bucketPtr->maxIdleSegments.load(std::memory_order_relaxed);
-            if (bucketPtr->autoReclaimOnRelease.load(std::memory_order_relaxed) &&
-                approxEmpty > maxIdle) {
-                Segment* victim = nullptr;
-                {
-                    auto& bucket = *bucketPtr;
-                    CatalogGuard bucketWrite(bucket.lock, true, true);
-                    const std::uint32_t lockedMaxIdle =
-                        bucket.maxIdleSegments.load(std::memory_order_relaxed);
-                    if (bucket.autoReclaimOnRelease.load(std::memory_order_relaxed) &&
-                        bucket.segmentCount > lockedMaxIdle) {
-                        const std::uint64_t nowMs = poolNowMs();
-                        std::uint32_t emptyFound = 0;
-                        Segment* oldest = nullptr;
-                        Segment** oldestLink = nullptr;
-                        for (auto** link = &bucket.head; *link; link = &(*link)->next) {
-                            Segment* cur = *link;
-                            if (cur->usedCount.load(std::memory_order_acquire) == 0) {
-                                std::uint64_t curTs = cur->becameEmptyMs.load(std::memory_order_relaxed);
-                                if (curTs == 0) {
-                                    curTs = nowMs;
-                                    cur->becameEmptyMs.store(curTs, std::memory_order_relaxed);
-                                }
-                                ++emptyFound;
-                                if (!oldest || curTs < oldest->becameEmptyMs.load(std::memory_order_relaxed)) {
-                                    oldest = cur;
-                                    oldestLink = link;
-                                }
-                            }
+        const bool becameNonFull = (prev == segment.capacity);
+        if (!becameEmpty && !becameNonFull) {
+            return;
+        }
+        if (becameNonFull && !becameEmpty) {
+            // Full -> non-full: publish lock-free into the candidate index.
+            publishCandidate(*bucketPtr, segment);
+            if (bucketPtr->hint.load(std::memory_order_relaxed) == nullptr) {
+                bucketPtr->hint.store(&segment, std::memory_order_relaxed);
+            }
+            return;
+        }
+
+        Segment* victim = nullptr;
+        {
+            Bucket& bucket = *bucketPtr;
+            CatalogGuard bucketWrite(bucket.lock, true, true);
+            if (segment.usedCount.load(std::memory_order_acquire) == 0 &&
+                !segment.inEmptyList) {
+                publishCandidate(bucket, segment);
+                linkEmpty(bucket, segment, poolNowMs());
+                const std::uint32_t maxIdle =
+                    bucket.maxIdleSegments.load(std::memory_order_relaxed);
+                if (bucket.autoReclaimOnRelease.load(std::memory_order_relaxed) &&
+                    bucket.emptyCount > maxIdle) {
+                    // Empty list is FIFO by becameEmpty time; reclaim at most
+                    // one oldest segment per release.
+                    Segment* oldest = bucket.emptyHead;
+                    if (oldest && oldest != &segment &&
+                        oldest->usedCount.load(std::memory_order_acquire) == 0) {
+                        unlinkEmpty(bucket, *oldest);
+                        removeCandidate(bucket, *oldest);
+                        unlinkFromBucketHead(bucket, *oldest);
+                        if (bucket.hint.load(std::memory_order_relaxed) == oldest) {
+                            bucket.hint.store(nullptr, std::memory_order_relaxed);
                         }
-                        if (emptyFound > lockedMaxIdle && oldest && oldestLink) {
-                            *oldestLink = oldest->next;
-                            if (bucket.hint.load(std::memory_order_relaxed) == oldest) {
-                                bucket.hint.store(nullptr, std::memory_order_relaxed);
-                            }
-                            --bucket.segmentCount;
-                            ++bucket.reclaimedSegments;
-                            bucket.reclaimedBytes += oldest->storageSize;
-                            --emptyFound;
-                            victim = oldest;
-                        }
-                        bucket.emptyApprox.store(emptyFound, std::memory_order_relaxed);
+                        --bucket.segmentCount;
+                        ++bucket.reclaimedSegments;
+                        bucket.reclaimedBytes += oldest->storageSize;
+                        bucket.emptyApprox.store(bucket.emptyCount, std::memory_order_relaxed);
+                        victim = oldest;
                     }
                 }
-                delete victim;
             }
         }
+        delete victim;
     }
 
     static void destroyBucket(Bucket* bucket) noexcept {
