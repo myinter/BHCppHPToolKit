@@ -28,7 +28,7 @@
 #include <type_traits>
 #include <algorithm>
 #include <array>
-#include <bit>
+#include <BHCppHPToolKit/Foundations/BitCompat.hpp>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -396,7 +396,7 @@ public:
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = std::countr_zero(_bucketOrder[i]);
+            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
             bool active = false;
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
@@ -415,7 +415,7 @@ public:
         sizes.reserve(_bucketCount);
         for (std::size_t i = 0; i < _bucketCount; ++i) {
             const auto size = _bucketOrder[i];
-            const auto idx = std::countr_zero(size);
+            const auto idx = bhcpp_bits::countr_zero(size);
             bool active = false;
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
@@ -432,7 +432,7 @@ public:
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = std::countr_zero(_bucketOrder[i]);
+            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
@@ -447,7 +447,7 @@ public:
         CatalogGuard write(_bucketMapLock, true, synchronized_);
         policy_ = policy;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = std::countr_zero(_bucketOrder[i]);
+            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
@@ -467,7 +467,7 @@ public:
         PoolStats out;
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = std::countr_zero(_bucketOrder[i]);
+            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
@@ -499,7 +499,7 @@ public:
                 if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
                     break;
                 }
-                const auto idx = std::countr_zero(_bucketOrder[i]);
+                const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
                 for (std::size_t s = 0; s < _highWaterShards; ++s) {
                     auto& bucket = _buckets[bucketSlot(idx, s)];
                     if (!bucket) continue;
@@ -596,7 +596,7 @@ public:
             std::size_t retained = 0;
             for (std::size_t i = 0; i < _bucketCount; ++i) {
                 const auto size = _bucketOrder[i];
-                const auto idx = std::countr_zero(size);
+                const auto idx = bhcpp_bits::countr_zero(size);
                 bool anyLive = false;
                 for (std::size_t s = 0; s < _highWaterShards; ++s) {
                     auto& bucket = _buckets[bucketSlot(idx, s)];
@@ -787,7 +787,7 @@ private:
 
     // ceil(log2(bytes)): exact powers stay in their own bucket.
     static unsigned sizeClass(std::size_t bytes) {
-        const auto index = std::bit_width(bytes - 1);
+        const auto index = bhcpp_bits::bit_width(bytes - 1);
         if (index >= std::numeric_limits<std::size_t>::digits) throw std::bad_alloc();
         return static_cast<unsigned>(index);
     }
@@ -881,7 +881,7 @@ private:
     static std::size_t normalizeShardCount(std::size_t count) noexcept {
         if (count <= 1) return 1;
         if (count >= kMaxShards) return kMaxShards;
-        return std::bit_ceil(count);
+        return bhcpp_bits::bit_ceil(count);
     }
 
     std::size_t bucketSlot(std::size_t sizeIdx, std::size_t shard) const noexcept {

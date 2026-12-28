@@ -227,8 +227,7 @@ public:
     // ---------- Numeric conversions (locale-independent via <charconv>) ----------
 
     // Format an integer (base 2..36) and append directly without intermediate allocation.
-    template<typename T>
-        requires (std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>)
+    template<typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>, int> = 0>
     PooledString& appendNumber(T value, int base = 10) {
         char buf[80];
         auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value, base);
@@ -239,8 +238,7 @@ public:
     }
 
     // Format a floating-point value (shortest round-trip) and append directly.
-    template<typename T>
-        requires std::is_floating_point_v<T>
+    template<typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
     PooledString& appendNumber(T value, std::chars_format fmt = std::chars_format::general) {
         char buf[128];
         auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value, fmt);
@@ -251,8 +249,7 @@ public:
     }
 
     // Format a floating-point value with explicit precision and append directly.
-    template<typename T>
-        requires std::is_floating_point_v<T>
+    template<typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
     PooledString& appendNumber(T value, std::chars_format fmt, int precision) {
         char buf[256];
         auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value, fmt, precision);
@@ -263,8 +260,7 @@ public:
     }
 
     // Construct a PooledString from an integer (base 2..36). Short numbers stay inline (no pool alloc).
-    template<typename T>
-        requires (std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>)
+    template<typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>, int> = 0>
     static PooledString fromNumber(T value, int base = 10,
                                    BlockMemPool& pool = BlockMemPool::global()) {
         PooledString out(pool);
@@ -273,8 +269,7 @@ public:
     }
 
     // Construct a PooledString from a floating-point value.
-    template<typename T>
-        requires std::is_floating_point_v<T>
+    template<typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
     static PooledString fromNumber(T value,
                                    std::chars_format fmt = std::chars_format::general,
                                    BlockMemPool& pool = BlockMemPool::global()) {
@@ -284,8 +279,7 @@ public:
     }
 
     // Construct a PooledString from a floating-point value with explicit precision.
-    template<typename T>
-        requires std::is_floating_point_v<T>
+    template<typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
     static PooledString fromNumber(T value,
                                    std::chars_format fmt,
                                    int precision,
@@ -296,8 +290,7 @@ public:
     }
 
     // Strictly parse the full string as an integer (rejects empty, trailing garbage, overflow).
-    template<typename T>
-        requires (std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>)
+    template<typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>, int> = 0>
     bool tryParse(T& out, int base = 10) const noexcept {
         const std::string_view sv = view();
         if (sv.empty()) return false;
@@ -311,8 +304,7 @@ public:
     }
 
     // Strictly parse the full string as a floating-point number.
-    template<typename T>
-        requires std::is_floating_point_v<T>
+    template<typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
     bool tryParse(T& out, std::chars_format fmt = std::chars_format::general) const noexcept {
         const std::string_view sv = view();
         if (sv.empty()) return false;
@@ -325,31 +317,27 @@ public:
         return true;
     }
 
-    template<typename T>
-        requires (std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>)
+    template<typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>, int> = 0>
     std::optional<T> parse(int base = 10) const noexcept {
         T value{};
         if (!tryParse(value, base)) return std::nullopt;
         return value;
     }
 
-    template<typename T>
-        requires std::is_floating_point_v<T>
+    template<typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
     std::optional<T> parse(std::chars_format fmt = std::chars_format::general) const noexcept {
         T value{};
         if (!tryParse(value, fmt)) return std::nullopt;
         return value;
     }
 
-    template<typename T>
-        requires (std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>)
+    template<typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool>, int> = 0>
     T parseOr(T fallback, int base = 10) const noexcept {
         T value{};
         return tryParse(value, base) ? value : fallback;
     }
 
-    template<typename T>
-        requires std::is_floating_point_v<T>
+    template<typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
     T parseOr(T fallback, std::chars_format fmt = std::chars_format::general) const noexcept {
         T value{};
         return tryParse(value, fmt) ? value : fallback;

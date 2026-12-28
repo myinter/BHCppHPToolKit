@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <bit>
+#include <BHCppHPToolKit/Foundations/BitCompat.hpp>
 #include <cstddef>
 #include <cstdint>
 
@@ -63,7 +63,7 @@ inline std::size_t round_up_to_multiple(std::size_t value, std::size_t multiple)
 }
 
 inline std::size_t find_first_zero_bit(uint64_t value) noexcept {
-    return static_cast<std::size_t>(std::countr_one(value));
+    return static_cast<std::size_t>(bhcpp_bits::countr_one(value));
 }
 
 } // namespace foudations

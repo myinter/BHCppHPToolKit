@@ -33,7 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
+#include <BHCppHPToolKit/Foundations/BitCompat.hpp>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -72,6 +72,17 @@ struct SegmentedObjectPoolTraits {
 
 namespace segmented_pool_detail {
 
+// C++17 兼容的 traits 成员探测（替代 C++20 requires 表达式）。
+template <class T, class = void>
+struct HasShardCount : std::false_type {};
+template <class T>
+struct HasShardCount<T, std::void_t<decltype(T::shard_count)>> : std::true_type {};
+
+template <class T, class = void>
+struct HasNumaPolicy : std::false_type {};
+template <class T>
+struct HasNumaPolicy<T, std::void_t<decltype(T::numa_policy)>> : std::true_type {};
+
 inline constexpr std::size_t kDefaultShards = 8;
 inline constexpr std::size_t kMaxShards = 64;
 
@@ -83,7 +94,7 @@ inline std::size_t osPageSize() noexcept {
 inline std::size_t normalizeShardCount(std::size_t count) noexcept {
     if (count <= 1) return 1;
     if (count >= kMaxShards) return kMaxShards;
-    return std::bit_ceil(count);
+    return bhcpp_bits::bit_ceil(count);
 }
 
 inline std::size_t recommendedShardCount(std::size_t threadCount = 0) noexcept {
@@ -264,7 +275,7 @@ public:
     }
 
     static constexpr std::size_t traitShardCount() noexcept {
-        if constexpr (requires { SegmentedObjectPoolTraits<T>::shard_count; }) {
+        if constexpr (segmented_pool_detail::HasShardCount<SegmentedObjectPoolTraits<T>>::value) {
             return static_cast<std::size_t>(SegmentedObjectPoolTraits<T>::shard_count);
         } else {
             return 0;
@@ -272,7 +283,7 @@ public:
     }
 
     static NumaPolicy traitNumaPolicy() noexcept {
-        if constexpr (requires { SegmentedObjectPoolTraits<T>::numa_policy; }) {
+        if constexpr (segmented_pool_detail::HasNumaPolicy<SegmentedObjectPoolTraits<T>>::value) {
             const NumaPolicy p = SegmentedObjectPoolTraits<T>::numa_policy;
             return supportsNuma() ? p : NumaPolicy::Off;
         } else {
