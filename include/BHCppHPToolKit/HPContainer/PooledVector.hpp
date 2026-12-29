@@ -99,8 +99,11 @@ public:
         _storage.sso.size = 0;
         CtorGuard guard{this};
         reserve(other.size());
-        for (const auto& value : other) {
-            emplace_back(value);
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            if (other.size()) std::memcpy(dataPtr(), other.dataPtr(), other.size() * sizeof(T));
+            setSize(other.size());
+        } else {
+            for (const auto& value : other) emplace_back(value);
         }
         guard.release();
     }
@@ -150,8 +153,11 @@ public:
         }
         _poolTag = reinterpret_cast<std::uintptr_t>(other.poolPtr()) | (isInline() ? kInlineBit : 0);
         reserve(other.size());
-        for (const auto& value : other) {
-            emplace_back(value);
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            if (other.size()) std::memcpy(dataPtr(), other.dataPtr(), other.size() * sizeof(T));
+            setSize(other.size());
+        } else {
+            for (const auto& value : other) emplace_back(value);
         }
         return *this;
     }
@@ -243,26 +249,10 @@ public:
 
         const size_type oldSize = size();
         T* oldData = dataPtr();
-        auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * newCapacity, sizeof(T)));
+        auto newStorage = storagePool().allocateAligned(std::max<std::size_t>(sizeof(T) * newCapacity, sizeof(T)), alignof(T));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
 
-        if constexpr (std::is_trivially_copyable_v<T>) {
-            if (oldSize > 0) {
-                std::memcpy(newData, oldData, oldSize * sizeof(T));
-            }
-        } else {
-            size_type i = 0;
-            try {
-                for (; i < oldSize; ++i) {
-                    new (newData + i) T(std::move_if_noexcept(oldData[i]));
-                }
-            } catch (...) {
-                for (size_type j = 0; j < i; ++j) {
-                    newData[j].~T();
-                }
-                throw;
-            }
-        }
+        migrateElements(newData, oldData, oldSize);
 
         destroy_elements(0, oldSize);
         replaceWithHeap(std::move(newStorage), oldSize);
@@ -310,25 +300,11 @@ public:
             }
         }
 
-        auto newStorage = storagePool().allocate(sizeof(T) * curSize);
+        auto newStorage = storagePool().allocateAligned(sizeof(T) * curSize, alignof(T));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
         T* oldData = reinterpret_cast<T*>(_storage.heap.storage.bytes());
 
-        if constexpr (std::is_trivially_copyable_v<T>) {
-            std::memcpy(newData, oldData, curSize * sizeof(T));
-        } else {
-            size_type i = 0;
-            try {
-                for (; i < curSize; ++i) {
-                    new (newData + i) T(std::move_if_noexcept(oldData[i]));
-                }
-            } catch (...) {
-                for (size_type j = 0; j < i; ++j) {
-                    newData[j].~T();
-                }
-                throw;
-            }
-        }
+        migrateElements(newData, oldData, curSize);
 
         destroy_elements(0, curSize);
         _storage.heap.storage = std::move(newStorage);
@@ -357,20 +333,14 @@ public:
         if (nextCapacity > (std::numeric_limits<size_type>::max)() / sizeof(T)) {
             throw std::bad_array_new_length();
         }
-        auto newStorage = storagePool().allocate(std::max<std::size_t>(sizeof(T) * nextCapacity, sizeof(T)));
+        auto newStorage = storagePool().allocateAligned(std::max<std::size_t>(sizeof(T) * nextCapacity, sizeof(T)), alignof(T));
         T* newData = reinterpret_cast<T*>(newStorage.bytes());
         T* oldData = dataPtr();
         // 先在旧缓冲仍有效时构造新元素，确保 push_back(v[0]) 等自引用参数在扩容期间不会失效。
         new (newData + curSize) T(std::forward<Args>(args)...);
-        size_type i = 0;
         try {
-            for (; i < curSize; ++i) {
-                new (newData + i) T(std::move_if_noexcept(oldData[i]));
-            }
+            migrateElements(newData, oldData, curSize);
         } catch (...) {
-            for (size_type j = 0; j < i; ++j) {
-                newData[j].~T();
-            }
             newData[curSize].~T();
             throw;
         }
@@ -582,6 +552,21 @@ private:
                 ? (std::numeric_limits<size_type>::max)()
                 : curCap * 2);
         reserve(nextCapacity);
+    }
+
+    static void migrateElements(T* destination, T* source, size_type count) {
+        if constexpr (std::is_trivially_copyable_v<T>) {
+            if (count) std::memcpy(destination, source, count * sizeof(T));
+        } else {
+            size_type done = 0;
+            try {
+                for (; done < count; ++done)
+                    new (destination + done) T(std::move_if_noexcept(source[done]));
+            } catch (...) {
+                for (size_type i = 0; i < done; ++i) destination[i].~T();
+                throw;
+            }
+        }
     }
 
     void destroy_elements(size_type from, size_type to) noexcept {

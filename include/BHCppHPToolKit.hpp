@@ -6,6 +6,7 @@
 #include <BHCppHPToolKit/HPContainer/PooledList.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledMap.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledString.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledBuffer.hpp>
 #include <BHCppHPToolKit/HPContainer/PooledVector.hpp>
 #include <BHCppHPToolKit/HPContainer/RWRingQueue.hpp>
 #include <BHCppHPToolKit/HPContainer/SegVector.hpp>
@@ -13,6 +14,7 @@
 #include <BHCppHPToolKit/Memory/HugePageArena.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedObjectPool.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
+#include <BHCppHPToolKit/Memory/ThreadScratch.hpp>
 #include <BHCppHPToolKit/MultiPlatforms/PlatformMemory.hpp>
 #include <BHCppHPToolKit/MultiPlatforms/PlatformThread.hpp>
 #include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>

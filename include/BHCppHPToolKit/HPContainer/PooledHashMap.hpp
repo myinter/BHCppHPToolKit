@@ -537,7 +537,7 @@ public:
         tmp._maxLoadFactor = _maxLoadFactor;
         tmp._hasher = _hasher;
         tmp._equal = _equal;
-        tmp._storage = tmp.storagePool().allocate(sizeof(Entry) * newBucketCount, true);
+        tmp._storage = tmp.storagePool().allocateAligned(sizeof(Entry) * newBucketCount, alignof(Entry), true);
         tmp._entries = reinterpret_cast<Entry*>(tmp._storage.bytes());
         tmp._bucketCount = newBucketCount;
         tmp._size = 0;
@@ -570,7 +570,7 @@ public:
                     _size > std::numeric_limits<size_type>::max() / sizeof(size_type)) {
                     throw std::bad_alloc();
                 }
-                BlockMemPool::ByteBlock keysBlock = storagePool().allocate(sizeof(key_type) * _size);
+                BlockMemPool::ByteBlock keysBlock = storagePool().allocateAligned(sizeof(key_type) * _size, alignof(key_type));
                 BlockMemPool::ByteBlock oldIdxBlock = storagePool().allocate(sizeof(size_type) * _size);
                 BlockMemPool::ByteBlock dstIdxBlock = storagePool().allocate(sizeof(size_type) * _size);
                 key_type* newKeys = reinterpret_cast<key_type*>(keysBlock.bytes());

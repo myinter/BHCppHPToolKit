@@ -113,7 +113,10 @@ public:
         std::size_t capacity() const noexcept { return byte_capacity() / sizeof(T); }
         std::size_t byte_size() const noexcept { return static_cast<std::size_t>(_byteSize); }
         std::size_t byte_capacity() const noexcept {
-            return _segment ? static_cast<std::size_t>(_segment->blockSize) : 0;
+            if (!_segment) return 0;
+            if (!(_slotIndex & kAdjustedBit)) return _segment->blockSize;
+            const auto* base = _segment->data + static_cast<std::size_t>(slotIndex()) * _segment->blockSize;
+            return static_cast<std::size_t>(_segment->blockSize) - static_cast<std::size_t>(_data - base);
         }
         void set_byte_size(std::size_t bytes) noexcept {
             _byteSize = static_cast<std::uint32_t>(bytes);
@@ -154,6 +157,8 @@ public:
 
     private:
         friend class BlockMemPool;
+        static constexpr std::uint32_t kAdjustedBit = 0x80000000u;
+        std::uint32_t slotIndex() const noexcept { return _slotIndex & ~kAdjustedBit; }
 
         Block(Segment* segment,
               std::uint32_t slotIndex,
@@ -186,6 +191,8 @@ public:
     };
 
     using ByteBlock = Block<uint8_t>;
+    // Segment capacities are stored in uint32_t and buckets are powers of two.
+    static constexpr std::size_t maxBlockBytes = std::size_t{1} << 31;
     using NumaPolicy = multi_platforms::NumaPolicy;
 
     enum class HugePageSize : int { MiB2 = 21, GiB1 = 30 };
@@ -335,6 +342,7 @@ public:
         }
 
         const auto index = sizeClass(std::max(requestedBytes, _minBlockSize));
+        if (index >= 32) throw std::bad_alloc();
         if (!synchronized_) return allocateLocal(index, requestedBytes, zeroInitialize);
         const std::size_t mask = _shardMask.load(std::memory_order_relaxed);
         const NumaPolicy policy = numaPolicy();
@@ -367,6 +375,28 @@ public:
         return allocateFromBucket(*bucketPtr, requestedBytes, zeroInitialize);
     }
 
+    // Overallocate a pool slot and align within it. The handle keeps the slot
+    // index for release; byte_capacity excludes the skipped prefix.
+    ByteBlock allocateAligned(std::size_t requestedBytes, std::size_t alignment,
+                              bool zeroInitialize = false) {
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw std::bad_alloc();
+        if (!requestedBytes) return {};
+        if (alignment <= alignof(std::max_align_t)) {
+            auto block = allocate(requestedBytes, zeroInitialize);
+            if (reinterpret_cast<std::uintptr_t>(block.bytes()) % alignment != 0) throw std::bad_alloc();
+            return block;
+        }
+        if (alignment - 1 > maxBlockBytes || requestedBytes > maxBlockBytes - (alignment - 1))
+            throw std::bad_alloc();
+        auto block = allocate(requestedBytes + alignment - 1, zeroInitialize);
+        const auto address = reinterpret_cast<std::uintptr_t>(block._data);
+        const auto offset = (alignment - (address & (alignment - 1))) & (alignment - 1);
+        block._data += offset;
+        if (offset) block._slotIndex |= ByteBlock::kAdjustedBit;
+        block._byteSize = static_cast<std::uint32_t>(requestedBytes);
+        return block;
+    }
+
     ByteBlock allocateZeroed(std::size_t requestedBytes) {
         return allocate(requestedBytes, true);
     }
@@ -382,7 +412,7 @@ public:
             throw std::bad_array_new_length();
         }
         const std::size_t requestedBytes = sizeof(T) * count;
-        ByteBlock block = allocate(requestedBytes, zeroInitialize);
+        ByteBlock block = allocateAligned(requestedBytes, alignof(T), zeroInitialize);
         Block<T> typedBlock(block._segment, block._slotIndex, block._byteSize, block._data, false);
         block.detach();
         return typedBlock;
@@ -985,6 +1015,7 @@ private:
         if (desiredBytes > maxBytes - padding) throw std::bad_alloc();
         const auto storageBytes = desiredBytes + padding;
         const std::size_t slotCount = std::max<std::size_t>(1, storageBytes / blockSize);
+        if (slotCount > ByteBlock::kAdjustedBit) throw std::bad_alloc();
         const NumaPolicy policy = numaPolicy();
         auto* arenaSet = hugeArenaSet_.load(std::memory_order_acquire);
         auto* arena = arenaSet ? arenaSet->arenaFor(numaNode, policy) : nullptr;
@@ -1249,8 +1280,8 @@ inline std::size_t BlockMemPool::Block<T>::use_count() const noexcept {
         return 0;
     }
     return _segment->synchronized
-        ? _segment->refCounts[_slotIndex].load(std::memory_order_acquire)
-        : _segment->localRefs[_slotIndex];
+        ? _segment->refCounts[slotIndex()].load(std::memory_order_acquire)
+        : _segment->localRefs[slotIndex()];
 }
 
 template<typename T>
@@ -1259,9 +1290,9 @@ inline void BlockMemPool::Block<T>::retain() noexcept {
         return;
     }
     if (_segment->synchronized)
-        _segment->refCounts[_slotIndex].fetch_add(1, std::memory_order_relaxed);
+        _segment->refCounts[slotIndex()].fetch_add(1, std::memory_order_relaxed);
     else
-        ++_segment->localRefs[_slotIndex];
+        ++_segment->localRefs[slotIndex()];
 }
 
 template<typename T>
@@ -1271,10 +1302,10 @@ inline void BlockMemPool::Block<T>::release() noexcept {
     }
 
     if (!_segment->synchronized) {
-        if (--_segment->localRefs[_slotIndex] == 0)
-            BlockMemPool::releaseLocal(*_segment, _slotIndex);
-    } else if (_segment->refCounts[_slotIndex].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        BlockMemPool::releaseSlot(*_segment, _slotIndex);
+        if (--_segment->localRefs[slotIndex()] == 0)
+            BlockMemPool::releaseLocal(*_segment, slotIndex());
+    } else if (_segment->refCounts[slotIndex()].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        BlockMemPool::releaseSlot(*_segment, slotIndex());
     }
 
     detach();

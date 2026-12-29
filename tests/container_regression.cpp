@@ -574,6 +574,142 @@ void transparentLookupAdvanced() {
     check(sum > 0 && moveMap.size() == 23, "iterator erase parity");
 }
 
+struct VecThrow {
+    int id;
+    static inline int copies = 0, live = 0;
+    explicit VecThrow(int n) : id(n) { ++live; }
+    VecThrow(const VecThrow& other) : id(other.id) { if (copies && --copies == 0) throw InjectedFailure{}; ++live; }
+    VecThrow(VecThrow&& other) noexcept(false) : id(other.id) { ++live; }
+    ~VecThrow() { --live; }
+};
+
+struct alignas(4096) OverAligned { unsigned char data[4096]{}; };
+
+void binaryBuffersAndPoolLimits() {
+    BlockMemPool pool;
+    for (std::size_t size : {std::size_t{4096}, std::size_t{16384}, std::size_t{65536}, std::size_t{1048576}, std::size_t{16777216}}) {
+        PooledBuffer bytes(pool);
+        bytes.resizeForOverwrite(size);
+        check(bytes.size() == size && bytes.capacity() == size, "binary buffer bucket boundary");
+        std::memset(bytes.data(), 0xa5, size);
+        PooledBuffer copy(bytes);
+        check(copy.size() == size && copy.data() != bytes.data() && copy.data()[size-1] == std::byte{0xa5}, "binary buffer deep copy");
+        bytes.resizeForOverwrite(size + 1);
+        check(bytes.capacity() == 2 * size && bytes.data()[0] == std::byte{0xa5}, "binary buffer growth");
+        auto moved = std::move(copy);
+        check(copy.empty() && moved.size() == size, "binary buffer move");
+    }
+    PooledBuffer alias(pool);
+    const std::string original(64, 'q');
+    alias.append(original);
+    alias.append(alias.view().substr(7, 31));
+    check(alias.size() == 95 && alias.view().substr(64) == std::string(31, 'q'), "binary buffer self append");
+    alias.assign(alias.view().substr(5, 40));
+    check(alias.size() == 40 && alias.view() == std::string(40, 'q'), "binary buffer self assign");
+    PooledBuffer retained(pool);
+    retained.resizeForOverwrite(4096);
+    retained.data()[0] = std::byte{0x5a};
+    bool bufferRejected = false;
+    try { retained.reserve(BlockMemPool::maxBlockBytes + 1); }
+    catch (const std::bad_alloc&) { bufferRejected = true; }
+    check(bufferRejected && retained.size() == 4096 && retained.data()[0] == std::byte{0x5a},
+          "failed binary buffer growth must preserve bytes");
+    const auto before = pool.stats().liveObjects;
+    for (std::size_t bytes : {BlockMemPool::maxBlockBytes + 1,
+                              static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())}) {
+        bool rejected = false;
+        try { auto block = pool.allocate(bytes); } catch (const std::bad_alloc&) { rejected = true; }
+        check(rejected && pool.stats().liveObjects == before, "unrepresentable bucket must be rejected");
+    }
+    bool rejected = false;
+    try { PooledString text(pool); text.reserve(BlockMemPool::maxBlockBytes); }
+    catch (const std::length_error&) { rejected = true; }
+    check(rejected, "string maximum must include trailing NUL");
+    rejected = false;
+    try { PooledVector<int> values(pool); values.reserve(BlockMemPool::maxBlockBytes / sizeof(int) + 1); }
+    catch (const std::bad_alloc&) { rejected = true; }
+    check(rejected, "vector maximum must match pool bucket limit");
+    rejected = false;
+    try { BlockMemPool largeMinimum(BlockMemPool::maxBlockBytes + 1); auto block = largeMinimum.allocate(1); }
+    catch (const std::bad_alloc&) { rejected = true; }
+    check(rejected, "unrepresentable minimum block size must be rejected");
+    for (bool synchronized : {false, true}) {
+        BlockMemPool alignedPool(64, 4096, 1, synchronized);
+        for (std::size_t alignment : {std::size_t{64}, std::size_t{4096}, std::size_t{65536}}) {
+            std::vector<BlockMemPool::ByteBlock> blocks;
+            for (int i = 0; i < 9; ++i) {
+                auto b = alignedPool.allocateAligned(5000, alignment, true);
+                check(reinterpret_cast<std::uintptr_t>(b.data()) % alignment == 0 &&
+                      b.byte_size() == 5000 && b.byte_capacity() >= 5000, "aligned block bounds");
+                for (std::size_t j = 0; j < b.byte_size(); ++j) check(b.bytes()[j] == 0, "aligned zeroing");
+                b.bytes()[b.byte_capacity()-1] = 0x5a;
+                auto copy = b;
+                check(copy.data() == b.data() && copy.byte_capacity() == b.byte_capacity(), "aligned copy ownership");
+                blocks.push_back(std::move(b));
+            }
+        }
+        if (synchronized) {
+            auto b = alignedPool.allocateAligned(5000, 4096);
+            b.bytes()[0] = 0x37;
+            std::atomic<bool> valid{false};
+            std::thread worker([copy = b, &valid] {
+                valid.store(reinterpret_cast<std::uintptr_t>(copy.data()) % 4096 == 0 &&
+                            copy.bytes()[0] == 0x37 && copy.byte_capacity() >= 5000,
+                            std::memory_order_relaxed);
+            });
+            worker.join();
+            check(valid.load(std::memory_order_relaxed), "aligned block cross-thread ownership");
+        }
+        auto typed = alignedPool.allocateAs<OverAligned>(3);
+        check(reinterpret_cast<std::uintptr_t>(typed.data()) % alignof(OverAligned) == 0 && typed.capacity() >= 3,
+              "over-aligned typed block");
+        PooledVector<OverAligned> v(alignedPool);
+        for (int i = 0; i < 5; ++i) v.emplace_back();
+        check(reinterpret_cast<std::uintptr_t>(v.data()) % alignof(OverAligned) == 0, "over-aligned vector");
+        v.shrink_to_fit();
+        check(reinterpret_cast<std::uintptr_t>(v.data()) % alignof(OverAligned) == 0, "over-aligned vector shrink");
+        PooledHashMap<int, OverAligned> m(alignedPool);
+        m.try_emplace(1);
+        check(reinterpret_cast<std::uintptr_t>(&m.at(1)) % alignof(OverAligned) == 0, "over-aligned map");
+        SegmentVector<OverAligned> seg(alignedPool);
+        seg.push_back(OverAligned{});
+        check(reinterpret_cast<std::uintptr_t>(&seg[0]) % alignof(OverAligned) == 0, "over-aligned segment");
+        RWRingQueue<OverAligned> q(2);
+        check(q.try_push(OverAligned{}), "over-aligned queue push");
+        OverAligned item{};
+        check(q.try_pop(item), "over-aligned queue pop");
+    }
+    rejected = false;
+    try { auto b = pool.allocateAligned(BlockMemPool::maxBlockBytes, 4096); }
+    catch (const std::bad_alloc&) { rejected = true; }
+    check(rejected, "aligned padding overflow must be rejected before allocation");
+    rejected = false;
+    try { auto b = pool.allocateAligned(1, 24); }
+    catch (const std::bad_alloc&) { rejected = true; }
+    check(rejected, "invalid alignment must be rejected");
+    auto ordinary = pool.allocateAs<std::max_align_t>(4);
+    check(reinterpret_cast<std::uintptr_t>(ordinary.data()) % alignof(std::max_align_t) == 0,
+          "fundamental alignment is required");
+    PooledVector<int> values(pool);
+    for (int i=0; i<7; ++i) values.push_back(i+10);
+    values.push_back(values[0]);
+    check(values.back() == 10 && values[0] == 10, "trivial vector self reference during growth");
+    {
+        PooledVector<VecThrow> v(pool);
+        v.emplace_back(17);
+        while (v.size() < v.capacity()) v.emplace_back(23);
+        const auto size = v.size();
+        const auto live = VecThrow::live;
+        VecThrow::copies = 2;
+        bool threw = false;
+        try { v.push_back(v[0]); } catch (const InjectedFailure&) { threw = true; }
+        VecThrow::copies = 0;
+        check(threw && v.size() == size && v[0].id == 17 && VecThrow::live == live,
+              "vector alias growth copy failure must roll back");
+    }
+    check(VecThrow::live == 0, "vector failed growth must not leak");
+}
+
 int main() try {
     rehashRollback<PooledString>();
     check(Key::live == 0, "string map key leak");
@@ -586,6 +722,7 @@ int main() try {
         check(Item::live == 0, "queue item leak");
     }
     resizeAlias();
+    binaryBuffersAndPoolLimits();
     blockPoolReclaim();
     objectPoolReclaim();
     taggedInlineStringAndVector();

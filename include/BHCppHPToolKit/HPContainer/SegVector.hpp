@@ -91,7 +91,7 @@ private:
             segCap > std::numeric_limits<size_t>::max() / sizeof(BlockMemPool::ByteBlock)) {
             throw std::bad_alloc();
         }
-        auto selfBlock = pool.allocate(sizeof(ControlBlock));
+        auto selfBlock = pool.allocateAligned(sizeof(ControlBlock), alignof(ControlBlock));
         auto* c = new (selfBlock.bytes()) ControlBlock(&pool, std::move(selfBlock));
         try {
             c->segmentsBlock = pool.allocate(sizeof(T*) * segCap);
@@ -124,7 +124,7 @@ private:
         if (segmentSize > std::numeric_limits<size_t>::max() / sizeof(T)) {
             throw std::bad_alloc();
         }
-        auto segBlock = pool.allocate(sizeof(T) * segmentSize);
+        auto segBlock = pool.allocateAligned(sizeof(T) * segmentSize, alignof(T));
         T* seg = reinterpret_cast<T*>(segBlock.bytes());
         size_t constructed = 0;
         try {

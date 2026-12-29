@@ -108,7 +108,7 @@ private:
             throw std::bad_alloc();
         }
 
-        BlockMemPool::ByteBlock newStorage = pool_instance().allocate(sizeof(Slot) * newCapacity, true);
+        BlockMemPool::ByteBlock newStorage = pool_instance().allocateAligned(sizeof(Slot) * newCapacity, alignof(Slot), true);
         Slot* newBuffer = reinterpret_cast<Slot*>(newStorage.bytes());
         const std::size_t actualCapacity = newStorage.byte_capacity() / sizeof(Slot);
         initializeSlots(newBuffer, actualCapacity);
@@ -199,7 +199,7 @@ public:
                          int yield = 8,
                          int sleep_us = 3)
         : _lock(needSleep, spin, yield, sleep_us),
-          _storage(pool_instance().allocate(sizeof(Slot) * capacity, true)),
+          _storage(pool_instance().allocateAligned(sizeof(Slot) * capacity, alignof(Slot), true)),
           _buffer(reinterpret_cast<Slot*>(_storage.bytes())),
           _overwriteWhenFull(overwriteWhenFull),
           _autoExpand(autoExpand) {

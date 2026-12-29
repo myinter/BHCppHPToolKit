@@ -387,7 +387,7 @@ private:
     static_assert(kInlineCapacity <= 255, "kInlineCapacity must fit in uint8_t");
 
     static constexpr size_type maxSize() noexcept {
-        return static_cast<size_type>(std::numeric_limits<std::uint32_t>::max()) - 1;
+        return BlockMemPool::maxBlockBytes - 1;
     }
 
     BlockMemPool* pool() const noexcept {
