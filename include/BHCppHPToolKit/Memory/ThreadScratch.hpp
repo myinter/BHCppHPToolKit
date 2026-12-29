@@ -11,6 +11,8 @@
 #pragma once
 
 #include <array>
+#include <thread>
+#include <exception>
 #include <cstddef>
 #include <memory>
 #include <type_traits>
@@ -36,13 +38,14 @@ public:
     public:
         Lease() noexcept = default;
         Lease(Lease &&other) noexcept
-            : ptr_(std::exchange(other.ptr_, nullptr)),
+            : ptr_(other.take()),
               slot_(other.slot_),
               heap_(other.heap_) {}
         Lease &operator=(Lease &&other) noexcept {
             if (this != &other) {
                 release();
-                ptr_ = std::exchange(other.ptr_, nullptr);
+                ptr_ = other.take();
+                owner_ = std::this_thread::get_id();
                 slot_ = other.slot_;
                 heap_ = other.heap_;
             }
@@ -52,9 +55,9 @@ public:
         Lease &operator=(const Lease &) = delete;
         ~Lease() { release(); }
 
-        T &get() const noexcept { return *ptr_; }
-        T *operator->() const noexcept { return ptr_; }
-        T &operator*() const noexcept { return *ptr_; }
+        T &get() const noexcept { check(); return *ptr_; }
+        T *operator->() const noexcept { check(); return ptr_; }
+        T &operator*() const noexcept { check(); return *ptr_; }
         explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
     private:
@@ -62,7 +65,18 @@ public:
         Lease(T *ptr, std::size_t slot, bool heap) noexcept
             : ptr_(ptr), slot_(slot), heap_(heap) {}
 
+        // A foreign thread must never trim or return a thread-local slot.
+        void check() const noexcept {
+            if (ptr_ && owner_ != std::this_thread::get_id()) std::terminate();
+        }
+        T* take() noexcept {
+            check();
+            return std::exchange(ptr_, nullptr);
+        }
+        std::thread::id owner_ = std::this_thread::get_id();
+
         void release() noexcept {
+            check();
             if (ptr_) {
                 ThreadScratch::release(ptr_, slot_, heap_);
                 ptr_ = nullptr;
@@ -82,7 +96,12 @@ public:
                     s.slots[i] = std::make_unique<T>();
                 }
                 s.inUse[i] = true;
-                s.slots[i]->clear();
+                try {
+                    s.slots[i]->clear();
+                } catch (...) {
+                    s.inUse[i] = false;
+                    throw;
+                }
                 return Lease(s.slots[i].get(), i, false);
             }
         }
@@ -100,7 +119,7 @@ private:
             // 在主槽位构造前完成 T 依赖的 thread_local 资源初始化，
             // 保证线程退出时 State（及槽位析构）先于这些资源销毁。
             slots[0] = std::make_unique<T>();
-            slots[1] = std::make_unique<T>();
+
         }
     };
 
@@ -111,6 +130,7 @@ private:
 
     static void release(T *ptr, std::size_t slot, bool heap) noexcept {
         if constexpr (bhcpp_scratch_detail::HasTrim<T>::value) {
+            static_assert(noexcept(ptr->trim()), "scratch trim must be noexcept");
             ptr->trim();
         }
         if (heap) {

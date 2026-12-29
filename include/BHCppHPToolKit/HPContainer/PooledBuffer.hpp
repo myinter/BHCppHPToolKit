@@ -60,6 +60,12 @@ public:
         block_.set_byte_size(next);
     }
     void assign(std::string_view bytes) {
+        if (bytes.empty()) return clear();
+        if (bytes.size() <= capacity()) {
+            std::memmove(data(), bytes.data(), bytes.size());
+            block_.set_byte_size(bytes.size());
+            return;
+        }
         PooledBuffer copy(*pool_);
         copy.append(bytes);
         *this = std::move(copy);

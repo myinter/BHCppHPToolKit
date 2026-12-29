@@ -1,5 +1,7 @@
 #define BH_DISABLE_GLOBAL_QUEUES
 #include <BHCppHPToolKit.hpp>
+#include <BHCppHPToolKit/Memory/ThreadScratch.hpp>
+#include <BHCppHPToolKit/HPContainer/PooledBuffer.hpp>
 #include <array>
 #include <atomic>
 #include <iostream>
@@ -710,7 +712,40 @@ void binaryBuffersAndPoolLimits() {
     check(VecThrow::live == 0, "vector failed growth must not leak");
 }
 
+struct ThrowScratch {
+    static inline int made = 0, failures = 2;
+    ThrowScratch() { ++made; }
+    void clear() { if (failures > 0) { --failures; throw InjectedFailure{}; } }
+};
 int main() try {
+    {
+        using Pool = ThreadScratch<ThrowScratch>;
+        for (int j = 0; j < 2; ++j) {
+            try {
+                Pool::acquire();
+                check(false, "clear failure expected");
+            } catch (const InjectedFailure&) {}
+        }
+        for (int j = 0; j < 5; ++j) { auto lease = Pool::acquire(); }
+        check(ThrowScratch::made == 1, "clear leaked a slot or eager second slot");
+        auto a = Pool::acquire(), b = Pool::acquire(), c = Pool::acquire();
+        a = std::move(c);
+        auto d = Pool::acquire();
+        check(ThrowScratch::made == 3 && !c && &*d != &*b, "nested scratch move assignment");
+        PooledBuffer buf(BlockMemPool::global());
+        buf.assign(std::string(65536, 'x'));
+        auto ptr = buf.data();
+        auto cap = buf.capacity();
+        buf.assign(buf.view().substr(1, 1024));
+        check(buf.view() == std::string(1024, 'x'), "self assignment");
+        for (int j = 0; j < 100; ++j) buf.assign(std::string(1024, 'y'));
+        check(buf.data() == ptr && buf.capacity() == cap, "assign must retain capacity");
+        buf.assign({});
+        check(buf.empty() && buf.data() == ptr, "empty assign");
+        std::string grown(cap + 1, 'z');
+        buf.assign(grown);
+        check(buf.view() == grown && buf.capacity() > cap, "assign growth");
+    }
     rehashRollback<PooledString>();
     check(Key::live == 0, "string map key leak");
     rehashRollback<std::unique_ptr<int>>();
