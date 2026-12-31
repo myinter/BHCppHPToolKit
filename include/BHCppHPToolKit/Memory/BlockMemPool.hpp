@@ -43,6 +43,9 @@ class BlockMemPool {
     friend struct PoolLocalityTestAccess;
 #endif
 private:
+#ifdef BH_POOL_ALLOCATION_DIAGNOSTICS
+    inline static std::atomic<std::uint64_t> allocationRequests_{0};
+#endif
     struct Segment;
     struct Bucket;
     struct CacheToken { Segment* segment = nullptr; std::uint32_t slot = 0; };
@@ -372,7 +375,15 @@ public:
     BlockMemPool(BlockMemPool&&) = delete;
     BlockMemPool& operator=(BlockMemPool&&) = delete;
 
+#ifdef BH_POOL_ALLOCATION_DIAGNOSTICS
+    static std::uint64_t allocationRequests() noexcept {
+        return allocationRequests_.load(std::memory_order_relaxed);
+    }
+#endif
     ByteBlock allocate(std::size_t requestedBytes, bool zeroInitialize = false) {
+#ifdef BH_POOL_ALLOCATION_DIAGNOSTICS
+        allocationRequests_.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (requestedBytes == 0) {
             return {};
         }
