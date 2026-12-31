@@ -162,6 +162,18 @@ public:
           _sleepMicros(sleep_us > 0 ? static_cast<uint32_t>(sleep_us) : 1u),
           _needSleep(needSleep) {}
 
+    bool tryReadLock() noexcept {
+        auto current = state.load(std::memory_order_relaxed);
+        return !(current & WRITER) && current < WRITER - 1 &&
+            state.compare_exchange_strong(current, current + 1,
+                std::memory_order_acquire, std::memory_order_relaxed);
+    }
+    bool tryWriteLock() noexcept {
+        uint32_t current = 0;
+        return state.compare_exchange_strong(current, WRITER,
+            std::memory_order_acquire, std::memory_order_relaxed);
+    }
+
     void readLock() {
         uint32_t attempts = 0;
         for (;;) {

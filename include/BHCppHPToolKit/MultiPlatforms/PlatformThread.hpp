@@ -145,7 +145,7 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
         infos[i].index = i;
         infos[i].type = CPUCoreType::Unknown;
         infos[i].physicalCoreId = i;
-        infos[i].clusterId = 0;
+        infos[i].clusterId = i;
         infos[i].numaNode = 0;
     }
 
@@ -174,6 +174,8 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
         for (unsigned int bit = 0; bit < sizeof(DWORD_PTR) * 8 && bit < logicalCount; ++bit) {
             if ((mask & (static_cast<DWORD_PTR>(1) << bit)) == 0) continue;
             infos[bit].physicalCoreId = physId;
+            // Without an L3 relation, keep distinct physical cores separate.
+            infos[bit].clusterId = physId;
             infos[bit].type = (hasSMT && !firstLogical) ? CPUCoreType::HyperThread : CPUCoreType::Unknown;
             firstLogical = false;
         }
@@ -183,13 +185,18 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
     queryRelation(RelationCache, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& cur) {
         if (cur.Relationship != RelationCache || cur.Cache.Level != 3) return;
         const DWORD_PTR mask = cur.Cache.GroupMask.Mask;
-        const unsigned int cid = nextClusterId++;
+        const unsigned int cid = logicalCount + nextClusterId++;
         for (unsigned int bit = 0; bit < sizeof(DWORD_PTR) * 8 && bit < logicalCount; ++bit) {
             if ((mask & (static_cast<DWORD_PTR>(1) << bit)) != 0) {
                 infos[bit].clusterId = cid;
             }
         }
     });
+    std::map<unsigned int, unsigned int> clusterRemap;
+    for (auto& cpu : infos) {
+        const auto next = static_cast<unsigned int>(clusterRemap.size());
+        cpu.clusterId = clusterRemap.emplace(cpu.clusterId, next).first->second;
+    }
 
     queryRelation(RelationNumaNode, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& cur) {
         if (cur.Relationship != RelationNumaNode) return;
@@ -241,13 +248,20 @@ inline std::vector<CPUCoreInfo> collectCPUCoreInfos() {
             }
         }
 
-        // L3 shared cache domain ID maps 1:1 to AMD Zen CCDs and ARM/Intel LLC clusters.
-        unsigned int rawCluster = 0;
-        if (readUnsignedIntFile(cpuBase + "/cache/index3/id", rawCluster) ||
-            readUnsignedIntFile(cpuBase + "/topology/cluster_id", rawCluster) ||
-            readUnsignedIntFile(cpuBase + "/topology/die_id", rawCluster) ||
-            readUnsignedIntFile(cpuBase + "/topology/physical_package_id", rawCluster)) {
-            rawClusterIds[cpu] = rawCluster;
+        // Cache index numbers and topology/cluster_id are not portable L3 IDs.
+        // Use the shared CPU list to identify the actual L3 domain. If it is
+        // unavailable, group only SMT siblings rather than merging sockets.
+        rawClusterIds[cpu] = infos[cpu].physicalCoreId;
+        for (unsigned int index = 0; index < 32; ++index) {
+            const auto cache = cpuBase + "/cache/index" + std::to_string(index);
+            unsigned int level = 0;
+            if (!readUnsignedIntFile(cache + "/level", level)) break;
+            if (level != 3) continue;
+            std::string shared;
+            if (!readTextFile(cache + "/shared_cpu_list", shared)) continue;
+            const auto ids = parseCPUIndexList(shared);
+            if (!ids.empty()) rawClusterIds[cpu] = *std::min_element(ids.begin(), ids.end());
+            break;
         }
 
         if (!readUnsignedIntFile(cpuBase + "/cpufreq/cpuinfo_max_freq", maxFreq[cpu])) {
