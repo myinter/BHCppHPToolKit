@@ -54,7 +54,8 @@ private:
             Erased = 2
         };
 
-        size_type hash = 0;
+        // 32 位哈希足以索引当前规模的开放寻址表，条目缩小 8B。
+        std::uint32_t hash = 0;
         uint8_t state = Empty;
         alignas(value_type) unsigned char storage[sizeof(value_type)];
 
@@ -284,8 +285,8 @@ public:
     void max_load_factor(float value) noexcept {
         if (!(value >= 0.1f)) {
             _maxLoadFactor = 0.1f;
-        } else if (value > 0.9f) {
-            _maxLoadFactor = 0.9f;
+        } else if (value > 0.98f) {
+            _maxLoadFactor = 0.98f;
         } else {
             _maxLoadFactor = value;
         }
@@ -347,7 +348,7 @@ public:
     template<typename... Args>
     std::pair<iterator, bool> try_emplace(const key_type& key, Args&&... args) {
         ensure_capacity_for_insert();
-        const size_type hashValue = _hasher(key);
+        const std::uint32_t hashValue = static_cast<std::uint32_t>(_hasher(key));
         size_type index = 0;
         Entry* slot = find_slot_for_insert(key, hashValue, index);
         if (slot->state == Entry::Occupied) {
@@ -370,7 +371,7 @@ public:
     template<typename... Args>
     std::pair<iterator, bool> try_emplace(key_type&& key, Args&&... args) {
         ensure_capacity_for_insert();
-        const size_type hashValue = _hasher(key);
+        const std::uint32_t hashValue = static_cast<std::uint32_t>(_hasher(key));
         size_type index = 0;
         Entry* slot = find_slot_for_insert(key, hashValue, index);
         if (slot->state == Entry::Occupied) {
@@ -583,7 +584,7 @@ public:
                         if (_entries[i].state != Entry::Occupied) {
                             continue;
                         }
-                        const size_type hashValue = _entries[i].hash;
+                        const std::uint32_t hashValue = _entries[i].hash;
                         size_type dstIdx = hashValue & (newBucketCount - 1);
                         while (tmp._entries[dstIdx].state != Entry::Empty) {
                             dstIdx = (dstIdx + 1) & (newBucketCount - 1);
@@ -662,7 +663,7 @@ private:
 
     std::pair<iterator, bool> insert_value(value_type&& value) {
         ensure_capacity_for_insert();
-        const size_type hashValue = _hasher(value.first);
+        const std::uint32_t hashValue = static_cast<std::uint32_t>(_hasher(value.first));
         size_type index = 0;
         Entry* slot = find_slot_for_insert(value.first, hashValue, index);
         if (slot->state == Entry::Occupied) {
@@ -678,14 +679,14 @@ private:
         return {iterator(this, index), true};
     }
 
-    void insert_rehashed_value(value_type&& value, size_type hashValue) {
+    void insert_rehashed_value(value_type&& value, std::uint32_t hashValue) {
         size_type index = 0;
         Entry* slot = find_slot_for_insert(value.first, hashValue, index);
         construct_entry(slot, hashValue, std::move(value));
         ++_size;
     }
 
-    void insert_rehashed_value_copy(const value_type& value, size_type hashValue) {
+    void insert_rehashed_value_copy(const value_type& value, std::uint32_t hashValue) {
         size_type index = 0;
         Entry* slot = find_slot_for_insert(value.first, hashValue, index);
         new (slot->value_ptr()) value_type(value);
@@ -694,7 +695,7 @@ private:
         ++_size;
     }
 
-    void construct_entry(Entry* entry, size_type hashValue, value_type&& value) {
+    void construct_entry(Entry* entry, std::uint32_t hashValue, value_type&& value) {
         new (entry->value_ptr()) value_type(std::move(value));
         entry->hash = hashValue;
         entry->state = Entry::Occupied;
@@ -720,7 +721,7 @@ private:
             return 0;
         }
 
-        const size_type hashValue = _hasher(key);
+        const std::uint32_t hashValue = static_cast<std::uint32_t>(_hasher(key));
         size_type index = hashValue & (_bucketCount - 1);
 
         for (size_type probe = 0; probe < _bucketCount; ++probe) {
@@ -746,7 +747,7 @@ private:
             return 0;
         }
 
-        const size_type hashValue = _hasher(key);
+        const std::uint32_t hashValue = static_cast<std::uint32_t>(_hasher(key));
         size_type index = hashValue & (_bucketCount - 1);
 
         for (size_type probe = 0; probe < _bucketCount; ++probe) {
@@ -764,7 +765,7 @@ private:
         return _bucketCount;
     }
 
-    Entry* find_slot_for_insert(const key_type& key, size_type hashValue, size_type& foundIndex) noexcept {
+    Entry* find_slot_for_insert(const key_type& key, std::uint32_t hashValue, size_type& foundIndex) noexcept {
         size_type index = hashValue & (_bucketCount - 1);
         Entry* firstErased = nullptr;
         size_type firstErasedIndex = _bucketCount;

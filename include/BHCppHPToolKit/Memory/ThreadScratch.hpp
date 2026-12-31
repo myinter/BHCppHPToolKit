@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "SegmentedShared.hpp"
 #include <array>
 #include <thread>
 #include <exception>
@@ -93,7 +94,7 @@ public:
         for (std::size_t i = 0; i < s.inUse.size(); ++i) {
             if (!s.inUse[i]) {
                 if (!s.slots[i]) {
-                    s.slots[i] = std::make_unique<T>();
+                    s.slots[i] = make_segmented_unique_local<T>();
                 }
                 s.inUse[i] = true;
                 try {
@@ -105,20 +106,20 @@ public:
                 return Lease(s.slots[i].get(), i, false);
             }
         }
-        auto tmp = std::make_unique<T>();
+        auto tmp = make_segmented_unique_local<T>();
         tmp->clear();
         return Lease(tmp.release(), 0, true);
     }
 
 private:
     struct State {
-        std::array<std::unique_ptr<T>, 2> slots;
+        std::array<SegmentedLocalUniquePtr<T>, 2> slots;
         std::array<bool, 2> inUse{false, false};
 
         State() {
             // 在主槽位构造前完成 T 依赖的 thread_local 资源初始化，
             // 保证线程退出时 State（及槽位析构）先于这些资源销毁。
-            slots[0] = std::make_unique<T>();
+            slots[0] = make_segmented_unique_local<T>();
 
         }
     };
@@ -134,7 +135,7 @@ private:
             ptr->trim();
         }
         if (heap) {
-            delete ptr;
+            SegmentedLocalUniquePtr<T> temporary(ptr);
         } else if (slot < state().inUse.size()) {
             state().inUse[slot] = false;
         }

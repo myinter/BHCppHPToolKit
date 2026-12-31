@@ -103,3 +103,60 @@ SegmentedLocalUniquePtr<T> make_segmented_unique_local(Args&&... args) {
         throw;
     }
 }
+
+// 池化裸指针对象：生命周期严格绑定到单一持有者，由持有者在析构/重置时显式归还池，
+// 省去智能指针的 deleter 封装与共享计数开销（适合缓存、暂存状态等内部小对象）。
+template <class T, class... Args>
+T* make_segmented_raw(Args&&... args) {
+    bh_pool_detail::SharedAllocator<T, SegmentedObjectPoolScope::Global> allocator;
+    auto* slot = allocator.allocate(1);
+    try {
+        return std::construct_at(slot, std::forward<Args>(args)...);
+    } catch (...) {
+        allocator.deallocate(slot, 1);
+        throw;
+    }
+}
+
+template <class T>
+void destroy_segmented_raw(T* object) noexcept {
+    if (!object) return;
+    std::destroy_at(object);
+    bh_pool_detail::SharedAllocator<T, SegmentedObjectPoolScope::Global>{}.deallocate(object, 1);
+}
+
+template <class T>
+void reset_segmented_raw(T*& object) noexcept {
+    if (!object) return;
+    T* old = object;
+    object = nullptr;
+    destroy_segmented_raw(old);
+}
+
+// 线程本地池版本：对象始终在同一线程分配与归还时使用，免去全局池分片/锁与 owner 前缀开销。
+template <class T, class... Args>
+T* make_segmented_raw_local(Args&&... args) {
+    bh_pool_detail::SharedAllocator<T, SegmentedObjectPoolScope::ThreadLocal> allocator;
+    auto* slot = allocator.allocate(1);
+    try {
+        return std::construct_at(slot, std::forward<Args>(args)...);
+    } catch (...) {
+        allocator.deallocate(slot, 1);
+        throw;
+    }
+}
+
+template <class T>
+void destroy_segmented_raw_local(T* object) noexcept {
+    if (!object) return;
+    std::destroy_at(object);
+    bh_pool_detail::SharedAllocator<T, SegmentedObjectPoolScope::ThreadLocal>{}.deallocate(object, 1);
+}
+
+template <class T>
+void reset_segmented_raw_local(T*& object) noexcept {
+    if (!object) return;
+    T* old = object;
+    object = nullptr;
+    destroy_segmented_raw_local(old);
+}
