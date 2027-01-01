@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Synthetic ownership benchmark; it does not bind threads or measure LLC traffic.
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
 #include <chrono>
 #include <ctime>
 #include <iostream>
@@ -62,7 +62,7 @@ int main(int argc, char** argv) try {
         cpus.push_back({id, multi_platforms::CPUCoreType::Unknown, id, id % domains, 0});
     bh_pool::PoolTopology topology(cpus);
 #endif
-    std::barrier start(threads + 1), exchange(threads);
+    SmartBarrier start(threads + 1), exchange(threads);
     std::vector<std::array<Pair, 8>> handoff(threads);
     std::vector<std::vector<double>> samples(threads);
     std::vector<std::uint64_t> sums(threads);

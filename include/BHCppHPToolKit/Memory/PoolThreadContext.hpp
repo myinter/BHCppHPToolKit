@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "../MultiPlatforms/PlatformThread.hpp"
 #include <algorithm>
 #include <array>
@@ -9,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -38,7 +38,7 @@ struct PoolShardSample {
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
 struct PoolShardCounters;
 struct PoolDiagnosticsRegistry {
-    std::mutex mutex;
+    SmartLock registryLock;
     std::vector<PoolShardCounters*> shards;
 };
 inline PoolDiagnosticsRegistry& poolDiagnosticsRegistry() {
@@ -54,7 +54,7 @@ struct alignas(64) PoolShardCounters {
         try {
             cluster = c; sizeClass = s; pool = name;
             auto& registry = poolDiagnosticsRegistry();
-            std::lock_guard<std::mutex> guard(registry.mutex);
+            SmartLock::Guard guard(registry.registryLock);
             registry.shards.push_back(this);
             registered = true;
         } catch (...) {} // Diagnostics must not change allocation behavior.
@@ -62,7 +62,7 @@ struct alignas(64) PoolShardCounters {
     ~PoolShardCounters() {
         if (!registered) return;
         auto& registry = poolDiagnosticsRegistry();
-        std::lock_guard<std::mutex> guard(registry.mutex);
+        SmartLock::Guard guard(registry.registryLock);
         auto it = std::find(registry.shards.begin(), registry.shards.end(), this);
         if (it != registry.shards.end()) registry.shards.erase(it);
     }
@@ -74,7 +74,7 @@ struct alignas(64) PoolShardCounters {
 };
 inline std::vector<PoolShardSample> poolLocalityStats() {
     auto& registry = poolDiagnosticsRegistry();
-    std::lock_guard<std::mutex> guard(registry.mutex);
+    SmartLock::Guard guard(registry.registryLock);
     std::vector<PoolShardSample> result;
     for (auto* shard : registry.shards) result.push_back(shard->sample(shard->cluster, shard->sizeClass));
     return result;
@@ -179,7 +179,7 @@ public:
         const auto* context = topology_.find(cpu);
         if (!context) return false;
         base = context->localShardId / poolShardsPerCpu;
-        std::lock_guard<std::mutex> guard(lock_);
+        SmartLock::Guard guard(lock_);
         lane = 0;
         for (std::size_t i = 1; i < poolShardsPerCpu; ++i)
             if (users_[base][i] < users_[base][lane]) lane = i;
@@ -199,13 +199,13 @@ public:
     }
 
     void release(std::size_t base, std::size_t lane) noexcept {
-        std::lock_guard<std::mutex> guard(lock_);
+        SmartLock::Guard guard(lock_);
         --users_[base][lane];
     }
 
 private:
     PoolTopology topology_;
-    std::mutex lock_;
+    SmartLock lock_{true, 40};
     std::vector<std::array<std::size_t, poolShardsPerCpu>> users_;
 };
 

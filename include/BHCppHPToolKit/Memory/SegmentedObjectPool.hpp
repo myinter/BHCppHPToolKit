@@ -28,7 +28,6 @@
 #include <new>
 #include <vector>
 #include <memory>
-#include <mutex>
 #include <type_traits>
 #include <cassert>
 #include <utility>
@@ -213,45 +212,15 @@ class SegmentedObjectPool {
         Segment& operator=(const Segment&) = delete;
     };
 
-    // 用于线程安全场景的自旋锁 Spin lock for thread-safe scenarios
-    // 用于确保对象回收的线程安全 Used to ensure thread safety for object recycling
-    struct SpinLock {
-        std::atomic<bool> flag{false};
-        inline bool try_lock() noexcept {
-            return !flag.load(std::memory_order_relaxed) &&
-                   !flag.exchange(true, std::memory_order_acquire);
-        }
-        inline void lock() noexcept {
-            unsigned spins = 0;
-            for (;;) {
-                if (!flag.load(std::memory_order_relaxed) &&
-                    !flag.exchange(true, std::memory_order_acquire)) {
-                    return;
-                }
-                if (spins < 16) {
-                    ++spins;
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-                    __builtin_ia32_pause();
-#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-                    asm volatile("yield" ::: "memory");
-#endif
-                } else {
-                    std::this_thread::yield();
-                }
-            }
-        }
-        inline void unlock() noexcept {
-            flag.store(false, std::memory_order_release);
-        }
-    };
-
-    // RAII LockGuard for facilitating the use of spin locks
-    // 简化自旋锁使用的 RAII LockGuard
+    // Pool shards share the same lock implementation as the rest of the toolkit.
+    using SpinLock = CompactSmartLock;
     struct LockGuard {
         SpinLock& lock;
         explicit LockGuard(SpinLock& l) : lock(l) { lock.lock(); }
-        LockGuard(SpinLock& l, std::adopt_lock_t) : lock(l) {}
+        LockGuard(SpinLock& l, SmartLock::AdoptLock) noexcept : lock(l) {}
         ~LockGuard() { lock.unlock(); }
+        LockGuard(const LockGuard&) = delete;
+        LockGuard& operator=(const LockGuard&) = delete;
     };
 
 public:
@@ -582,7 +551,7 @@ public:
                         if (auto* borrowed = tryBorrow(context)) return borrowed;
                         shard->lock.lock();
                     }
-                    LockGuard g(shard->lock, std::adopt_lock);
+                    LockGuard g(shard->lock, SmartLock::adopt);
                     for (std::size_t i = 0; i < LocalCache::batch; ++i) {
                         void* reserved = takeSlotFromShard(*shard);
                         setSlotOwner(reserved, reinterpret_cast<std::uintptr_t>(owner));
@@ -597,7 +566,7 @@ public:
                 if (auto* borrowed = tryBorrow(context)) return borrowed;
                 shard->lock.lock();
             }
-            LockGuard g(shard->lock, std::adopt_lock);
+            LockGuard g(shard->lock, SmartLock::adopt);
             void* slot = takeSlotFromShard(*shard);
             // Direct topology allocations have no cache owner. Record the
             // original CPU even if the freeing thread changes mode or unbinds.

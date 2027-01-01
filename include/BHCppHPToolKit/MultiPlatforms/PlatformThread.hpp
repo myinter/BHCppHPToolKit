@@ -10,10 +10,14 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#if defined(__MINGW32__) && __has_include(<pthread.h>)
+#include <pthread.h>
+#endif
 #elif defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -53,6 +57,18 @@ struct CPUCoreInfo {
 };
 
 namespace detail {
+
+#ifdef _WIN32
+template<class Handle>
+inline HANDLE windowsThreadHandle(Handle handle) {
+    if constexpr (std::is_pointer_v<Handle>) return static_cast<HANDLE>(handle);
+#if defined(__MINGW32__) && __has_include(<pthread.h>)
+    else return static_cast<HANDLE>(pthread_gethandle(static_cast<pthread_t>(handle)));
+#else
+    else return reinterpret_cast<HANDLE>(handle);
+#endif
+}
+#endif
 
 inline bool readTextFile(const std::string& path, std::string& output) {
     std::ifstream file(path.c_str(), std::ios::in);
@@ -399,7 +415,7 @@ inline void setThreadPriority(std::thread &t, ThreadPriority p) {
         case ThreadPriority::Normal: pri = THREAD_PRIORITY_NORMAL; break;
         case ThreadPriority::Background: pri = THREAD_PRIORITY_LOWEST; break;
     }
-    SetThreadPriority(t.native_handle(), pri);
+    SetThreadPriority(detail::windowsThreadHandle(t.native_handle()), pri);
 #elif defined(__linux__) || defined(__APPLE__)
     sched_param sch{};
     int policy = SCHED_OTHER;
@@ -434,7 +450,7 @@ inline bool bindThreadToCPU(std::thread &t, unsigned int cpuIndex) {
 #ifdef _WIN32
     if (cpuIndex >= sizeof(DWORD_PTR) * 8) return false;
     DWORD_PTR mask = static_cast<DWORD_PTR>(1) << cpuIndex;
-    return SetThreadAffinityMask(t.native_handle(), mask) != 0;
+    return SetThreadAffinityMask(detail::windowsThreadHandle(t.native_handle()), mask) != 0;
 #elif defined(__linux__)
     if (cpuIndex >= CPU_SETSIZE) return false;
     cpu_set_t cpuset;

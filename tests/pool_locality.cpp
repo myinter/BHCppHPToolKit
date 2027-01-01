@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
 #define BH_POOL_TEST_ACCESS 1
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include <BHCppHPToolKit/Memory/BlockMemPool.hpp>
 #include <BHCppHPToolKit/Memory/SegmentedShared.hpp>
 #include <atomic>
 #include <array>
-#include <barrier>
 #include <cstdlib>
 #include <future>
 #include <iostream>
-#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -162,7 +161,7 @@ int main() {
     // all four lanes. Verify every allocation, including contested refills.
     for (auto mode : {bh_pool::PoolLocalityMode::Topology, bh_pool::PoolLocalityMode::LocalCache}) {
         bh_pool::configurePoolLocality(mode);
-        std::barrier ready(16);
+        SmartBarrier ready(16);
         std::array<std::thread, 16> roles;
         for (unsigned id = 0; id < roles.size(); ++id) roles[id] = std::thread([&, id] {
             bh_pool::PoolThreadContext ctx;
@@ -335,7 +334,7 @@ int main() {
         // Make the ownership transfer explicit. The rendezvous aligns the
         // two frees, but never protects the pool or serializes reclamation.
         std::array<std::atomic<bool>, 2> ready{};
-        std::barrier releaseTogether(2);
+        SmartBarrier releaseTogether(2);
         constexpr int rounds = 1024;
         auto dropSlot = [&](unsigned i) {
             for (int n = 0; n < rounds; ++n) {
@@ -394,15 +393,15 @@ int main() {
     bh_pool::unregisterPoolThread();
     // Each allocate_shared control block type owns its own topology shards.
     check(Item::live.load() == 0);
-    std::barrier barrier(8);
-    struct Mailbox { std::mutex mutex; Held held; };
+    SmartBarrier barrier(8);
+    struct Mailbox { SmartLock mailboxLock; Held held; };
     std::array<Mailbox, 8> exchange;
     std::vector<std::thread> threads;
     for (unsigned i = 0; i < 8; ++i) threads.emplace_back([&, i] {
         simulate(i % 2 ? a : b);
         for (int round = 0; round < 100; ++round) {
             {
-                std::lock_guard lock(exchange[i].mutex);
+                SmartLock::Guard lock(exchange[i].mailboxLock);
                 auto& held = exchange[i].held;
                 for (int j = 0; j < 16; ++j) {
                     held.blocks.push_back(BlockMemPool::global().allocate(128));
@@ -412,7 +411,7 @@ int main() {
             barrier.arrive_and_wait();
             {
                 auto& other = exchange[(i + 7) % 8];
-                std::lock_guard lock(other.mutex);
+                SmartLock::Guard lock(other.mailboxLock);
                 other.held = {};
             }
             barrier.arrive_and_wait();

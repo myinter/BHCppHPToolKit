@@ -1410,7 +1410,7 @@ private:
             }
         }
 
-        SmartLock _lock;
+        SmartLock _lock{true, 20};
         std::atomic<std::uint64_t> _normalDoneEpoch{0};
         std::atomic<std::uint64_t> _stoppedEpoch{0};
         std::atomic<std::uint64_t> _stopWorkEpoch{0};

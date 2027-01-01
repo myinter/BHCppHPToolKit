@@ -33,7 +33,6 @@
 #include <BHCppHPToolKit/Foundations/BitCompat.hpp>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -774,7 +773,7 @@ private:
             if (write_) lock_.writeLock();
             else lock_.readLock();
         }
-        CatalogGuard(RWSmartLock& lock, bool write, std::adopt_lock_t)
+        CatalogGuard(RWSmartLock& lock, bool write, SmartLock::AdoptLock)
             : lock_(lock), write_(write), enabled_(true) {}
         ~CatalogGuard() {
             if (!enabled_) return;
@@ -1184,7 +1183,7 @@ private:
                 if (auto borrowed = tryBorrow(bucket, bytes, zeroInitialize)) return borrowed;
                 bucket.lock.writeLock();
             }
-            CatalogGuard guard(bucket.lock, true, std::adopt_lock);
+            CatalogGuard guard(bucket.lock, true, SmartLock::adopt);
             for (std::size_t i = 0; i < LocalCache::batch; ++i) {
                 std::size_t slot = 0;
                 bool wasEmpty = false;

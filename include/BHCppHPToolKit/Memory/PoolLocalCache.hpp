@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <BHCppHPToolKit/MultiThreadAndMutex/BHLocks.hpp>
 #include "PoolThreadContext.hpp"
 #include "../MultiThreadAndMutex/BHLocks.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
-#include <mutex>
 #include <type_traits>
 
 namespace bh_pool::detail {
@@ -85,7 +85,7 @@ public:
             return;
         }
         {
-            std::lock_guard<SmartLock> lock(o->remoteLock);
+            SmartLock::Guard lock(o->remoteLock);
             if (!o->closed && o->remoteCount < remoteCapacity) {
                 o->remote[o->remoteCount++] = {token, key};
                 return;
@@ -108,7 +108,7 @@ private:
         drop(o);
     }
     static void drain(Owner* o) noexcept {
-        std::unique_lock<SmartLock> lock(o->remoteLock);
+        SmartLock::UniqueLock lock(o->remoteLock);
         const auto n = o->remoteCount;
         if (!n) return;
         // A short burst for one size class fits directly on the local stack.
@@ -131,7 +131,7 @@ private:
         }
         drainSlow(o, n, std::move(lock));
     }
-    static void drainSlow(Owner* o, std::size_t n, std::unique_lock<SmartLock> lock) noexcept {
+    static void drainSlow(Owner* o, std::size_t n, SmartLock::UniqueLock lock) noexcept {
         std::array<Entry, remoteCapacity> entries;
         std::copy_n(o->remote.begin(), n, entries.begin());
         o->remoteCount = 0;
@@ -146,7 +146,7 @@ private:
         Owner* o = active_;
         active_ = nullptr;
         {
-            std::lock_guard<SmartLock> lock(o->remoteLock);
+            SmartLock::Guard lock(o->remoteLock);
             o->closed = true;
         }
         drain(o);
