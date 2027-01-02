@@ -9,11 +9,55 @@
 #include <future>
 #include <iostream>
 #include <stdexcept>
+#include <source_location>
 #include <thread>
 #include <vector>
 
-static void check(bool ok) {
-    if (!ok) { std::cerr << "pool locality check failed\n"; std::abort(); }
+static void check(bool ok, std::source_location where = std::source_location::current()) {
+    if (!ok) { std::cerr << "pool locality check failed at " << where.line() << '\n'; std::abort(); }
+}
+
+static void checkRawAllocations() {
+    for (bool synchronized : {false, true}) {
+        BlockMemPool pool(16, 4096, 1, synchronized);
+        check(pool.allocateRaw(0) == nullptr);
+        pool.deallocateRaw(nullptr);
+        bool rejected = false;
+        try { (void)pool.allocateRaw(std::numeric_limits<std::size_t>::max()); }
+        catch (const std::bad_alloc&) { rejected = true; }
+        check(rejected);
+        std::vector<void*> pointers;
+        for (unsigned i = 1; i <= 400; ++i) {
+            const auto bytes = 1 + (i * 137) % 8192;
+            auto* p = static_cast<unsigned char*>(pool.allocateRaw(bytes));
+            check(reinterpret_cast<std::uintptr_t>(p) % alignof(std::max_align_t) == 0);
+            std::memset(p, static_cast<int>(i & 255), bytes);
+            pointers.push_back(p);
+            auto shared = pool.allocate(bytes, true);
+            auto copy = shared;
+            check(copy.use_count() == 2 && copy.bytes()[0] == 0);
+        }
+        auto release = [&] {
+            for (unsigned i = 0; i < pointers.size(); ++i) {
+                auto* p = static_cast<unsigned char*>(pointers[i]);
+                check(p[0] == ((i + 1) & 255));
+                pool.deallocateRaw(p);
+            }
+        };
+        if (synchronized) { std::thread remote(release); remote.join(); }
+        else release();
+        PoolReclaimPolicy policy;
+        policy.keepIdleSegments = 0;
+        policy.idleCooldownMs = 0;
+        policy.maxReclaimPerCall = 0;
+        (void)pool.reclaim(poolNowMs(), policy);
+    }
+    auto& global = BlockMemPool::global();
+    std::vector<void*> pointers;
+    for (unsigned i = 0; i < 2048; ++i) pointers.push_back(global.allocateRaw(1 + i % 1024));
+    std::thread remote([&] { for (auto* p : pointers) global.deallocateRaw(p); });
+    remote.join();
+    BlockMemPool::flushCurrentPoolCache();
 }
 
 struct alignas(128) Item {
@@ -27,25 +71,92 @@ struct alignas(128) Item {
 };
 struct LargeTopologyItem { int value; explicit LargeTopologyItem(int v) : value(v) {} };
 struct BorrowItem { int value; };
+struct HarvestItem { std::uint64_t value; };
 
 // Lock a preferred shard in the test to exercise borrowing deterministically.
 struct PoolLocalityTestAccess {
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-    template<class T> static auto legacyShard(SegmentedObjectPool<T>& pool, unsigned i) {
-        return pool.shardCtrl_->shards[i].load();
+    static void checkBoundedObjectHarvest() {
+        using Pool = SegmentedObjectPool<HarvestItem>;
+        auto& pool = Pool::instance();
+        for (bool batch : {false, true}) {
+            std::array<HarvestItem*, 160> slots{};
+            check(pool.atomicAllocSlotsBatch(slots.data(), slots.size()) == slots.size());
+            auto* segment = Pool::segmentFromPtr(slots[0]);
+            for (auto* slot : slots) check(Pool::segmentFromPtr(slot) == segment);
+            std::thread remote([&] {
+                if (batch) pool.atomicFreeSlotsBatch(slots.data(), slots.size());
+                else for (auto* slot : slots) pool.atomic_deallocate_storage(slot);
+            });
+            remote.join();
+            check(Pool::harvestRemote(segment) == Pool::kRemoteHarvestBatch);
+            check(segment->remotePending != nullptr);
+            auto* reused = pool.atomic_allocate_storage();
+            pool.atomic_deallocate_storage(reused);
+            pool.flushCurrentPoolCache();
+            check(pool.atomic_stats().liveObjects == 0);
+        }
     }
-    static unsigned unboundCount(unsigned key) {
-        auto* cache = BlockMemPool::unbound_;
-        return cache ? cache->bins[key - BlockMemPool::kUnboundMin].count : 0;
+
+    static void checkSegmentLayoutAndPurge(bool synchronized) {
+        BlockMemPool pool(16, 4096, 1, synchronized);
+        auto block = pool.allocate(48, true);
+        auto* segment = block._segment;
+        auto* data = block.bytes();
+        check(reinterpret_cast<std::uintptr_t>(segment) % 65536 == 0);
+        check(reinterpret_cast<std::uintptr_t>(data) % multi_platforms::os_page_size() == 0);
+        data[0] = 42;
+        block = {};
+        PoolReclaimPolicy keep;
+        keep.keepIdleSegments = 1;
+        keep.idleCooldownMs = 0;
+        keep.maxReclaimPerCall = 0;
+        auto result = pool.reclaim(poolNowMs(), keep);
+        check(result.segments == 0 && segment->purged.load());
+        auto reused = pool.allocate(48, true);
+        check(reused.bytes() == data && reused.bytes()[0] == 0 && !segment->purged.load());
+        reused = {};
+        keep.keepIdleSegments = 0;
+        check(pool.reclaim(poolNowMs(), keep).segments == 1);
     }
-#endif
+    static void checkClasses() {
+        using Classes = block_pool_detail::BlockSizeClasses;
+        for (unsigned i = 0; i < Classes::count; ++i) {
+            const auto size = Classes::bytes(i);
+            check(BlockMemPool::sizeClass(size) == i);
+            if (i) check(BlockMemPool::sizeClass(Classes::bytes(i - 1) + 1) == i);
+        }
+        check(Classes::bytes(Classes::count - 1) == BlockMemPool::maxBlockBytes);
+    }
+    static bool hasBlockOwner() { return BlockMemPool::LocalCache::current() != nullptr; }
+    static void checkRoutingChange() {
+        auto& pool = BlockMemPool::global();
+        bh_pool::configurePoolLocality(bh_pool::PoolLocalityMode::LocalCache);
+        auto cached = pool.allocate(48);
+        check(cached._segment->cacheOwner.load() != nullptr);
+        std::thread change([] { bh_pool::configurePoolLocality(bh_pool::PoolLocalityMode::Legacy); });
+        change.join();
+        BlockMemPool::CacheToken token;
+        check(!BlockMemPool::LocalCache::fastPop(&pool, pool.sizeClass(48), token));
+        auto direct = pool.allocate(48);
+        check(direct._segment->cacheOwner.load() == nullptr);
+        bh_pool::configurePoolLocality(bh_pool::PoolLocalityMode::LocalCache);
+        cached = {};
+        direct = {};
+        BlockMemPool::flushCurrentPoolCache();
+        auto again = pool.allocate(48);
+        const auto shards = pool.shardCount();
+        pool.setShardCount(shards == 1 ? 2 : 1);
+        check(!BlockMemPool::LocalCache::fastPop(&pool, pool.sizeClass(48), token));
+        auto rerouted = pool.allocate(48);
+        pool.setShardCount(shards);
+    }
     static void lockBlock(std::size_t cpu, unsigned sizeClass) {
         auto& pool = BlockMemPool::global();
-        pool._bucketPtrs[pool.bucketSlot(sizeClass, pool.kMaxShards + cpu)].load()->lock.writeLock();
+        pool._bucketPtrs[pool.bucketSlot(pool.sizeClass(std::size_t{1} << sizeClass), pool.kMaxShards + cpu)].load()->lock.writeLock();
     }
     static void unlockBlock(std::size_t cpu, unsigned sizeClass) {
         auto& pool = BlockMemPool::global();
-        pool._bucketPtrs[pool.bucketSlot(sizeClass, pool.kMaxShards + cpu)].load()->lock.writeUnlock();
+        pool._bucketPtrs[pool.bucketSlot(pool.sizeClass(std::size_t{1} << sizeClass), pool.kMaxShards + cpu)].load()->lock.writeUnlock();
     }
     static std::size_t blockShard(const BlockMemPool::ByteBlock& block) {
         return block._segment->ownerShard - BlockMemPool::kMaxShards;
@@ -55,30 +166,26 @@ struct PoolLocalityTestAccess {
     }
     template<class T> static std::size_t objectDomain(T* slot) {
         using Pool = SegmentedObjectPool<T>;
-        const auto tag = Pool::slotOwner(slot);
-        check(tag != 0);
-        const auto index = (tag & 1) ? tag >> 1 :
-            reinterpret_cast<typename Pool::LocalCache::Owner*>(tag)->shard;
-        return Pool::instance().shardCtrl_->localShards.load()->slots[index].load()->ownerCluster;
+        auto* seg = Pool::segmentFromPtr(slot);
+        check(seg != nullptr);
+        return seg->domainIndex;
     }
-    template<class T> static void lockObject(std::size_t cpu) {
-        auto& pool = SegmentedObjectPool<T>::instance();
-        pool.shardCtrl_->localShards.load()->slots[cpu].load()->lock.lock();
-    }
-    template<class T> static void unlockObject(std::size_t cpu) {
-        auto& pool = SegmentedObjectPool<T>::instance();
-        pool.shardCtrl_->localShards.load()->slots[cpu].load()->lock.unlock();
-    }
+    template<class T> static void lockObject(std::size_t) {}
+    template<class T> static void unlockObject(std::size_t) {}
     template<class T> static std::size_t objectShard(T* slot) {
-        const auto tag = SegmentedObjectPool<T>::slotOwner(slot);
-        check((tag & 1) != 0);
-        return tag >> 1;
+        using Pool = SegmentedObjectPool<T>;
+        auto* seg = Pool::segmentFromPtr(slot);
+        check(seg != nullptr);
+        return seg->ownerShard;
     }
 };
 
 // Exercise the ownership protocol independently of the host's affinity support.
 // Production registration verifies the OS mask; only this test injects a context.
 static void simulate(const bh_pool::PoolThreadContext& c) {
+    if (bh_pool::poolThreadContextValue.bound != c.bound ||
+        bh_pool::poolThreadContextValue.localShardId != c.localShardId)
+        bh_pool::flushPoolThreadCaches();
     bh_pool::poolThreadContextValue = c;
 }
 
@@ -87,79 +194,27 @@ struct Held {
     std::vector<std::shared_ptr<Item>> objects;
 };
 
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-static void checkUnbound(const bh_pool::PoolThreadContext& pinned) {
-    auto& pool = BlockMemPool::global();
-    const auto policy = pool.numaPolicy();
-    pool.setNumaPolicy(BlockMemPool::NumaPolicy::Off);
-    BlockMemPool::flushCurrentPoolCache();
-    const auto before = pool.stats().liveObjects;
-    std::thread worker([&] {
-        std::array<BlockMemPool::ByteBlock, 12> held;
-        for (unsigned key = 6; key <= 12; ++key) {
-            for (auto& h : held) h = pool.allocate(1u << key);
-            auto copy = held[0];
-            for (auto& h : held) h = {};
-            check(PoolLocalityTestAccess::unboundCount(key) == 8);
-            auto zero = pool.allocate(1u << key, true);
-            check(zero.bytes() != copy.bytes() && zero.use_count() == 1);
-            for (unsigned i = 0; i < (1u << key); ++i) check(zero.bytes()[i] == 0);
-        }
-        auto survivor = pool.allocate(128);
-        survivor.bytes()[0] = 77;
-        pool.clear();
-        check(survivor.bytes()[0] == 77 && pool.stats().liveObjects == before + 1);
-        survivor = {};
-        auto outstanding = pool.allocate(128);
-        std::thread other([&, h = std::move(outstanding)]() mutable {
-            simulate(pinned);
-            h = {};
-            check(PoolLocalityTestAccess::unboundCount(7) == 0);
-            auto local = pool.allocate(128);
-            check(PoolLocalityTestAccess::blockShard(local) == pinned.localShardId);
-        });
-        other.join();
-        (void)pool.allocate(128);
-        bh_pool::unregisterPoolThread();
-        check(PoolLocalityTestAccess::unboundCount(7) == 0);
-        (void)pool.allocate(128); // drained by TLS destruction
-    });
-    worker.join();
-    check(pool.stats().liveObjects == before);
-    pool.setNumaPolicy(policy);
-
-    // Force four original shards, then interleave their slots in a single
-    // consumer after reducing the preferred shard count. Exercise both
-    // overflow and TLS teardown with a different topology at release time.
-    struct LegacyNode { unsigned value; };
-    auto& objects = SegmentedObjectPool<LegacyNode>::instance();
-    objects.setShardCount(4);
-    std::array<LegacyNode*, 256> slots{};
-    for (unsigned i = 0; i < 4; ++i) {
+int main() {
+    checkRawAllocations();
+    PoolLocalityTestAccess::checkBoundedObjectHarvest();
+    PoolLocalityTestAccess::checkClasses();
+    PoolLocalityTestAccess::checkRoutingChange();
+    PoolLocalityTestAccess::checkSegmentLayoutAndPurge(false);
+    PoolLocalityTestAccess::checkSegmentLayoutAndPurge(true);
+    // Unbound threads use the same cache and may release after the owner exits.
+    {
+        bh_pool::configurePoolLocality(bh_pool::PoolLocalityMode::LocalCache);
+        std::vector<BlockMemPool::ByteBlock> blocks(256);
         std::thread producer([&] {
-            for (unsigned j = i; j < slots.size(); j += 4)
-                slots[j] = objects.atomic_allocate_storage();
+            for (auto& block : blocks) block = BlockMemPool::global().allocate(48, true);
+            check(PoolLocalityTestAccess::hasBlockOwner());
         });
         producer.join();
-        auto* shard = PoolLocalityTestAccess::legacyShard(objects, i);
-        check(shard != nullptr);
-        shard->lock.lock();
+        for (auto& block : blocks) {
+            check(block.use_count() == 1 && block.byte_capacity() == 48);
+            block = {};
+        }
     }
-    for (unsigned i = 0; i < 4; ++i)
-        PoolLocalityTestAccess::legacyShard(objects, i)->lock.unlock();
-    objects.setShardCount(1);
-    std::thread consumer([&] {
-        simulate(pinned);
-        for (auto* slot : slots) objects.atomic_deallocate_storage(slot);
-    });
-    consumer.join();
-    check(objects.atomic_stats().liveObjects == 0);
-    objects.atomic_reclaimIdle();
-    check(objects.atomic_stats().totalSegments == 0);
-}
-
-#endif
-int main() {
     std::vector<multi_platforms::CPUCoreInfo> cpus{
         {7, multi_platforms::CPUCoreType::Unknown, 4, 44, 3},
         {2, multi_platforms::CPUCoreType::Unknown, 1, 17, 0},
@@ -227,7 +282,7 @@ int main() {
         PoolLocalityTestAccess::unlockBlock(a.localShardId, 10);
         PoolLocalityTestAccess::lockObject<BorrowItem>(a.localShardId);
         auto* borrowedObject = borrowPool.atomic_allocate_storage();
-        check(PoolLocalityTestAccess::objectShard(borrowedObject) == sibling.localShardId);
+        check(PoolLocalityTestAccess::objectDomain(borrowedObject) == a.clusterIndex);
         borrowPool.atomic_deallocate_storage(borrowedObject);
         PoolLocalityTestAccess::unlockObject<BorrowItem>(a.localShardId);
     }
@@ -270,96 +325,54 @@ int main() {
         check(borrowPool.atomic_stats().liveObjects == 0);
     }
 
-    // A different thread on the same shard returns directly, even while
-    // the original cache remains open.
+    // Remote producers can publish more than a bounded queue's capacity.
+    // Closing with a pending batch must return each reservation exactly once.
     struct TestCacheTag {};
-    using TestCache = bh_pool::detail::PoolLocalCache<TestCacheTag, int, 1>;
+    using TestCache = bh_pool::detail::PoolLocalCache<TestCacheTag, void*, 1, 32>;
+    struct alignas(16) Node { void* words[2]; };
+    std::array<Node, 160> nodes{};
     std::atomic<int> returned{0};
-    auto giveBack = +[](void* p, int) noexcept { ++*static_cast<std::atomic<int>*>(p); };
+    auto giveBack = +[](void* p, void*) noexcept { ++*static_cast<std::atomic<int>*>(p); };
     simulate(a);
     auto* cacheOwner = TestCache::owner(&returned, giveBack, a.localShardId);
-    TestCache::reserve(cacheOwner, 0, 1);
-    int token = 0;
+    for (auto& node : nodes) {
+        TestCache::reserve(cacheOwner, 0, &node);
+        void* token = nullptr;
+        check(TestCache::pop(cacheOwner, 0, token) && token == &node);
+    }
+    std::array<std::thread, 2> producers;
+    for (unsigned i = 0; i < producers.size(); ++i) producers[i] = std::thread([&, i] {
+        bh_pool::RemoteFreeBatch batch;
+        for (unsigned j = i; j < 144; j += 2) TestCache::recycle(cacheOwner, 0, &nodes[j]);
+    });
+    for (auto& producer : producers) producer.join();
+    void* token = nullptr;
+    Node localNode{};
+    TestCache::reserve(cacheOwner, 0, &localNode);
     check(TestCache::pop(cacheOwner, 0, token));
-    std::thread sameShard([&] { simulate(a); TestCache::recycle(cacheOwner, 0, token); });
-    sameShard.join();
-    check(returned.load() == 1);
-    // Overflow, nested scopes, partial batches and a close before the final flush.
-    for (int i = 0; i < 75; ++i) {
-        TestCache::reserve(cacheOwner, 0, i);
+    for (unsigned i = 0; i < 1024; ++i) {
+        TestCache::recycle(cacheOwner, 0, token);
         check(TestCache::pop(cacheOwner, 0, token));
     }
-    std::thread producer([&] {
-        simulate(b);
+    check(cacheOwner->remoteHead.load() == nullptr);
+    check(cacheOwner->pending != nullptr);
+    check(returned.load() == 0);
+    TestCache::recycle(cacheOwner, 0, token);
+    check(TestCache::pop(cacheOwner, 0, token));
+    TestCache::recycle(cacheOwner, 0, token);
+    std::promise<void> pending, resume;
+    auto proceed = resume.get_future();
+    std::thread delayed([&] {
         bh_pool::RemoteFreeBatch batch;
-        for (int i = 0; i < 71; ++i) TestCache::recycle(cacheOwner, 0, i);
-        bh_pool::RemoteFreeBatch nested;
-        TestCache::recycle(cacheOwner, 0, 71);
+        for (unsigned i = 144; i < nodes.size(); ++i) TestCache::recycle(cacheOwner, 0, &nodes[i]);
+        pending.set_value();
+        proceed.wait();
     });
-    producer.join();
-    check(returned.load() == 9);
-    {
-        simulate(b);
-        // A real remote thread must not see the owner's TLS stack.
-        std::promise<void> pending, closed;
-        auto resume = closed.get_future();
-        std::thread delayed([&] {
-            simulate(b);
-            bh_pool::RemoteFreeBatch batch;
-            for (int i = 72; i < 75; ++i) TestCache::recycle(cacheOwner, 0, i);
-            pending.set_value();
-            resume.wait();
-        });
-        pending.get_future().wait();
-        TestCache::flushCurrent();
-        closed.set_value();
-        delayed.join();
-        check(returned.load() == 76);
-        simulate(a);
-    }
-
-    // Fill adjacent compact stacks at all block size boundaries. A wrong
-    // offset can silently overwrite a neighbour without tripping ASan.
-    using Mixed = bh_pool::detail::PoolLocalCache<TestCacheTag, int, 16>;
-    std::atomic<int> mixedReturned{0};
-    auto* mixedOwner = Mixed::owner(&mixedReturned, giveBack, a.localShardId);
-    int total = 0;
-    for (int k = 6; k < 16; ++k) {
-        for (int i = 0; i < static_cast<int>(Mixed::limit(k)); ++i) {
-            Mixed::reserve(mixedOwner, k, k * 100 + i);
-            ++total;
-        }
-    }
-    for (int k = 6; k < 16; ++k) {
-        for (int i = static_cast<int>(Mixed::limit(k)); i-- > 0;) {
-            check(Mixed::pop(mixedOwner, k, token));
-            check(token == k * 100 + i);
-        }
-        for (std::size_t i = 0; i < Mixed::limit(k); ++i)
-            Mixed::recycle(mixedOwner, k, k * 100 + static_cast<int>(i));
-    }
-    Mixed::flushCurrent();
-    check(mixedReturned.load() == total);
-
-    using LargeCache = bh_pool::detail::PoolLocalCache<TestCacheTag, int, 1, 32768>;
-    static_assert(LargeCache::limit(0) == 2 && LargeCache::refill(0) == 1);
-    auto* largeOwner = LargeCache::owner(&returned, giveBack, a.localShardId);
-    for (int i = 0; i < 7; ++i) {
-        LargeCache::reserve(largeOwner, 0, i);
-        check(LargeCache::pop(largeOwner, 0, token));
-    }
-    std::thread remoteLarge([&] {
-        simulate(b);
-        bh_pool::RemoteFreeBatch batch;
-        for (int i = 0; i < 7; ++i) LargeCache::recycle(largeOwner, 0, i);
-    });
-    remoteLarge.join();
-    check(LargeCache::pop(largeOwner, 0, token));
-    check(largeOwner->remoteCount == 5 && largeOwner->counts[0] == 1);
-    LargeCache::recycle(largeOwner, 0, token);
-    LargeCache::flushCurrent();
-    check(returned.load() == 83);
+    pending.get_future().wait();
     TestCache::flushCurrent();
+    resume.set_value();
+    delayed.join();
+    check(returned.load() == static_cast<int>(nodes.size() + 1));
     bh_pool::unregisterPoolThread();
 
     // The launcher's CPU set can exceed the list visible to the first
@@ -394,9 +407,12 @@ int main() {
     simulate(*topology.find(9));
     auto* second = pool.atomic_allocate_storage();
     auto secondBlock = BlockMemPool::global().allocate(256);
-    check(pool.atomic_stats().totalSegments == 2);
+    // Same L3 domain: the abandoned segment from CPU 2 is adopted in O(1) by CPU 9.
+    check(pool.atomic_stats().totalSegments == 1);
+    check(SegmentedObjectPool<Item>::kObjectOverheadBytes == 0);
+    check(PoolLocalityTestAccess::objectDomain(second) == topology.find(9)->clusterIndex);
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-    check(pool.localityStats().size() == 2);
+    check(pool.localityStats().size() == 1);
     std::size_t blockShards = 0;
     for (const auto& sample : BlockMemPool::global().localityStats())
         if (sample.sizeClass == 8) ++blockShards;
@@ -474,9 +490,16 @@ int main() {
     auto* big = mixed[1].bytes();
     std::thread remote([&] { mixed[0] = {}; mixed[1] = {}; });
     remote.join();
-    mixed[0] = BlockMemPool::global().allocate(256);
-    mixed[1] = BlockMemPool::global().allocate(512);
-    check(mixed[0].bytes() == small && mixed[1].bytes() == big);
+    bool foundSmall = false, foundBig = false;
+    std::vector<BlockMemPool::ByteBlock> refill;
+    for (unsigned i = 0; i < 128 && !(foundSmall && foundBig); ++i) {
+        auto block = BlockMemPool::global().allocate(i % 2 ? 512 : 256);
+        foundSmall |= block.bytes() == small;
+        foundBig |= block.bytes() == big;
+        refill.push_back(std::move(block));
+    }
+    check(foundSmall && foundBig);
+    refill.clear();
     mixed = {};
     bh_pool::unregisterPoolThread();
 
@@ -581,9 +604,6 @@ int main() {
     });
     for (auto& thread : threads) thread.join();
     check(Item::live.load() == 0);
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-    checkUnbound(a);
-#endif
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
     bool blockCounted = false, objectCounted = false, remoteCounted = false;
     for (const auto& sample : bh_pool::poolLocalityStats()) {

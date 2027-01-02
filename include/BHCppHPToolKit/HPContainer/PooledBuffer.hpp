@@ -3,6 +3,7 @@
 
 #include "../Memory/BlockMemPool.hpp"
 #include <cstddef>
+#include <bit>
 #include <cstring>
 #include <algorithm>
 #include <functional>
@@ -30,7 +31,10 @@ public:
 
     void reserve(std::size_t capacity) {
         if (capacity <= this->capacity()) return;
-        auto replacement = pool_->allocate(capacity);
+        // Preserve the buffer's geometric capacity contract as block classes
+        // become finer grained.
+        if (capacity > BlockMemPool::maxBlockBytes) throw std::bad_alloc();
+        auto replacement = pool_->allocate(std::bit_ceil(capacity));
         if (size()) std::memcpy(replacement.bytes(), data(), size());
         replacement.set_byte_size(size());
         block_ = std::move(replacement);

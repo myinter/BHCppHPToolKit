@@ -82,6 +82,52 @@ inline std::vector<PoolShardSample> poolLocalityStats() {
 #endif
 
 inline std::atomic<PoolLocalityMode> poolLocalityModeValue{PoolLocalityMode::LocalCache};
+// Cached routing decisions become stale when a process wide mode or a pool's
+// routing configuration changes. A single generation covers both changes.
+inline std::atomic<std::uint64_t> poolRoutingEpochValue{0};
+inline std::uint64_t poolRoutingEpoch() noexcept {
+    return poolRoutingEpochValue.load(std::memory_order_acquire);
+}
+
+// Only configuration changes and cache creation/retirement take this lock.
+// A registration points at a live thread's TLS slot until it is removed.
+struct PoolRouteRegistration {
+    std::atomic<const void*>* slot = nullptr;
+    const void* empty = nullptr;
+    PoolRouteRegistration* next = nullptr;
+};
+inline SmartLock& poolRouteLock() noexcept {
+    static SmartLock lock;
+    return lock;
+}
+inline PoolRouteRegistration* poolRouteHead = nullptr;
+inline bool activatePoolRoute(PoolRouteRegistration& route, std::atomic<const void*>& slot,
+                              const void* empty, const void* table, std::uint64_t epoch) noexcept {
+    SmartLock::Guard guard(poolRouteLock());
+    if (epoch != poolRoutingEpoch()) return false;
+    if (!route.slot) {
+        route.slot = &slot;
+        route.empty = empty;
+        route.next = poolRouteHead;
+        poolRouteHead = &route;
+    }
+    slot.store(table, std::memory_order_release);
+    return true;
+}
+inline void retirePoolRoute(PoolRouteRegistration& route) noexcept {
+    SmartLock::Guard guard(poolRouteLock());
+    auto** link = &poolRouteHead;
+    while (*link && *link != &route) link = &(*link)->next;
+    if (*link) *link = route.next;
+    if (route.slot) route.slot->store(route.empty, std::memory_order_release);
+    route = {};
+}
+inline void invalidatePoolRoutes() noexcept {
+    SmartLock::Guard guard(poolRouteLock());
+    poolRoutingEpochValue.fetch_add(1, std::memory_order_release);
+    for (auto* route = poolRouteHead; route; route = route->next)
+        route->slot->store(route->empty, std::memory_order_release);
+}
 inline std::atomic<bool> poolSiblingBorrowingValue{true};
 inline void configurePoolSiblingBorrowing(bool enabled) noexcept {
     poolSiblingBorrowingValue.store(enabled, std::memory_order_relaxed);
@@ -90,7 +136,8 @@ inline bool poolSiblingBorrowing() noexcept {
     return poolSiblingBorrowingValue.load(std::memory_order_relaxed);
 }
 inline void configurePoolLocality(PoolLocalityMode mode) noexcept {
-    poolLocalityModeValue.store(mode, std::memory_order_relaxed);
+    if (poolLocalityModeValue.exchange(mode, std::memory_order_acq_rel) != mode)
+        invalidatePoolRoutes();
 }
 inline PoolLocalityMode poolLocalityMode() noexcept {
     return poolLocalityModeValue.load(std::memory_order_relaxed);
@@ -227,6 +274,17 @@ inline void removePoolThreadCleanup(PoolThreadCleanup* node) noexcept {
     while (*link && *link != node) link = &(*link)->next;
     if (*link) *link = node->next;
 }
+// Thread exit integration point. The default implementation uses a C++ TLS
+// holder; a platform TLS key can invoke the same callback when substituted.
+class PoolThreadExitHook {
+    PoolThreadCleanup cleanup_;
+public:
+    explicit PoolThreadExitHook(void (*flush)() noexcept) noexcept : cleanup_{flush, nullptr} {
+        addPoolThreadCleanup(&cleanup_);
+    }
+    PoolThreadExitHook(const PoolThreadExitHook&) = delete;
+    ~PoolThreadExitHook() { removePoolThreadCleanup(&cleanup_); }
+};
 inline void flushPoolThreadCaches() noexcept {
     for (auto* node = poolThreadCleanups; node; node = node->next) node->flush();
 }

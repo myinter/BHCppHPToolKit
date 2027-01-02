@@ -1,22 +1,9 @@
-// This executable alone replaces array allocation. Fail one segment allocation
-// after the source and destination have already been constructed.
+// Fail one OS mapping after the source and destination have been constructed.
+#define BH_POOL_TEST_ALLOC_FAILURE 1
 #include <BHCppHPToolKit/HPContainer/PooledBuffer.hpp>
 #include <cstdlib>
 #include <new>
 #include <string>
-
-static thread_local bool failLargeArray = false;
-
-void* operator new[](std::size_t n) {
-    if (failLargeArray && n >= 1024 * 1024) {
-        failLargeArray = false;
-        throw std::bad_alloc();
-    }
-    if (void* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
-}
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 int main() {
     BlockMemPool pool(64, 4096, 1, false);
@@ -25,12 +12,13 @@ int main() {
     const auto ptr = buf.data();
     const auto cap = buf.capacity();
     std::string large(1024 * 1024, 'x');
-    failLargeArray = true;
+    using Allocator = bh_pool::detail::OSPageAllocator;
+    Allocator::failMappingAtLeast = 1024 * 1024;
     try {
         buf.assign(large);
         return 1;
     } catch (const std::bad_alloc&) {
-        if (failLargeArray || buf.data() != ptr || buf.capacity() != cap ||
+        if (Allocator::failMappingAtLeast || buf.data() != ptr || buf.capacity() != cap ||
             buf.view() != "original") return 2;
     }
     buf.assign(large);

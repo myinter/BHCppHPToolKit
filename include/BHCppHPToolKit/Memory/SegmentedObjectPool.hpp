@@ -5,42 +5,43 @@
  *
  * SegmentedObjectPool 对象池模板 / Segmented Object Pool Template
  *
- * 功能 / Features:
- * 1. 统一分配对象 / Unified object allocation
- * 2. 避免对象反复申请释放 / Avoid frequent allocation/deallocation
- * 3. 对象在内存中连续地址分配 / Objects allocated in contiguous memory
- * 4. 对象连续分配，极大提高遍历对象过程中的缓存命中率 / Continuous object allocation significantly reduces cache misses during traversal.
- * 5. 使用数组索引代替链表管理可用对象，提高内存局部性 / Use array indices instead of linked lists to manage free objects, improving memory locality.
- * 6. 申请空间大小依据操作系统内存页面大小，并以分段方式动态扩容 / Segment size follows OS page size and grows dynamically by segments.
- * 7. 适用于即时消息、高频交易系统、游戏数据等性能敏感场景 / Suitable for IM, HFT, game data, and other performance-sensitive scenarios.
- * 8. 带有 Atomic APIs，可用于并发环境中的创建和回收 / Provides atomic APIs for concurrent allocation and reclamation.
+ * Fixed Aligned Segment + Thread-Exclusive Active Segment architecture:
+ * 1. Zero per-object header overhead (no kOwnerPrefix, 100% contiguous slots).
+ * 2. O(1) segment lookup via bitmask (addr & ~(kSegSpan - 1)), no sortedSegments or binary search.
+ * 3. Thread-exclusive active segment in TLS (no 64-slot cap, no lock/atomic on local fast path).
+ * 4. Lock-free intrusive remoteFree stack for cross-thread releases (no capacity cap).
+ * 5. Thread-exit abandonment hands whole segments to L3/NUMA domain pools for O(1) adoption.
+ * 6. Backed by OSPageAllocator (zero operator new/delete bootstrap, HugeTLB suballocation,
+ *    two-level purge -> unmap reclamation).
  */
 
 #pragma once
 #include "../Foundations/MathBits.hpp"
-#include "HugePageArena.hpp"
+#include "OSPageAllocator.hpp"
 #include "PoolReclaim.hpp"
 #include "PoolThreadContext.hpp"
-#include "PoolLocalCache.hpp"
 #include "../MultiPlatforms/PlatformMemory.hpp"
-#include <cstddef>
-#include <cstdint>
-#include <new>
-#include <vector>
-#include <memory>
-#include <type_traits>
-#include <cassert>
-#include <utility>
-#include <iostream>
+#include "../MultiThreadAndMutex/BHLocks.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <BHCppHPToolKit/Foundations/BitCompat.hpp>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <typeinfo>
+#include <utility>
+#include <vector>
+
+// Forward declaration to avoid pulling BlockMemPool.hpp into SegmentedObjectPool.hpp.
+template <typename T>
+class PooledVector;
 
 enum class SegmentedObjectPoolHugePageSize : int {
     MiB2 = 21,
@@ -75,7 +76,7 @@ struct SegmentedObjectPoolTraits {
 
 namespace segmented_pool_detail {
 
-// C++17 兼容的 traits 成员探测（替代 C++20 requires 表达式）。
+// C++17 compatible traits detection.
 template <class T, class = void>
 struct HasShardCount : std::false_type {};
 template <class T>
@@ -117,30 +118,27 @@ inline std::atomic<std::size_t>& globalDefaultShardMask() noexcept {
 
 inline std::atomic<std::uint8_t>& globalDefaultNumaPolicy() noexcept {
     static std::atomic<std::uint8_t> policy{
-        static_cast<std::uint8_t>(multi_platforms::default_numa_policy())
+        static_cast<std::uint8_t>(bh_pool::detail::OSPageAllocator::defaultNumaPolicy())
     };
     return policy;
 }
 
-inline block_pool_detail::NumaHugePageArenaSet* sharedHugePageArenaSet(
-    SegmentedObjectPoolHugePageSize size) {
-    if (size != SegmentedObjectPoolHugePageSize::MiB2 &&
-        size != SegmentedObjectPoolHugePageSize::GiB1) {
-        throw std::invalid_argument("unsupported SegmentedObjectPool huge page size");
-    }
-    if (!block_pool_detail::hasHugeTLB) {
-        return nullptr;
-    }
-    if (size == SegmentedObjectPoolHugePageSize::MiB2) {
-        static auto* const arena2m = new block_pool_detail::NumaHugePageArenaSet(
-            static_cast<int>(SegmentedObjectPoolHugePageSize::MiB2));
-        (void)arena2m->arenaFor(0, multi_platforms::default_numa_policy());
-        return arena2m;
-    }
-    static auto* const arena1g = new block_pool_detail::NumaHugePageArenaSet(
-        static_cast<int>(SegmentedObjectPoolHugePageSize::GiB1));
-    (void)arena1g->arenaFor(0, multi_platforms::default_numa_policy());
-    return arena1g;
+inline std::uint64_t nextThreadOwnerId() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline std::uint64_t currentThreadOwnerId() noexcept {
+    thread_local const std::uint64_t id = nextThreadOwnerId();
+    return id;
+}
+
+inline constexpr bool hasHugeTLB() noexcept {
+#if defined(__linux__) && defined(MAP_HUGETLB)
+    return true;
+#else
+    return false;
+#endif
 }
 
 } // namespace segmented_pool_detail
@@ -181,38 +179,7 @@ class SegmentedObjectPool {
     friend struct PoolLocalityTestAccess;
 #endif
     static_assert(!std::is_abstract<T>::value, "T must be a complete, non-abstract type");
-    struct CacheTag {};
-    using LocalCache = bh_pool::detail::PoolLocalCache<CacheTag, void*, 1, sizeof(T)>;
 
-    struct Segment {
-        block_pool_detail::HugePageExtent extent;
-        unsigned char* heap_data = nullptr;           // 普通堆内存块 / Heap memory block
-        unsigned char* data = nullptr;                // 有效起始地址 / Effective memory base
-        void* freeHead = nullptr;                     // 本段空闲槽链表 / Per-segment intrusive freelist
-        std::size_t storageBytes = 0;                 // 段总字节数 / Total segment bytes
-        std::uint64_t becameEmptyMs = 0;              // 变为全空的时间戳 / Timestamp when emptied
-        Segment* availPrev = nullptr;
-        Segment* availNext = nullptr;
-        Segment* emptyPrev = nullptr;
-        Segment* emptyNext = nullptr;
-        Segment* reclaimNext = nullptr;
-        std::uint32_t capacity = 0;                   // 可容纳对象数 / Number of objects
-        std::uint32_t next_uninit = 0;                // 尚未构造的下一个索引 / Next uninitialized index
-        std::uint32_t usedCount = 0;                  // 本段存活对象数 / Live objects in segment
-        bool inAvailList = false;
-        bool inEmptyList = false;
-        bool numaMapped = false;
-
-        Segment() = default;
-        Segment(unsigned char* heap, std::uint32_t cap, std::size_t bytes, bool numa = false) noexcept
-            : heap_data(heap), data(heap), storageBytes(bytes), capacity(cap), numaMapped(numa) {}
-        Segment(block_pool_detail::HugePageExtent ext, std::uint32_t cap, std::size_t bytes) noexcept
-            : extent(std::move(ext)), heap_data(nullptr), data(extent.data()), storageBytes(bytes), capacity(cap) {}
-        Segment(const Segment&) = delete;
-        Segment& operator=(const Segment&) = delete;
-    };
-
-    // Pool shards share the same lock implementation as the rest of the toolkit.
     using SpinLock = CompactSmartLock;
     struct LockGuard {
         SpinLock& lock;
@@ -223,6 +190,101 @@ class SegmentedObjectPool {
         LockGuard& operator=(const LockGuard&) = delete;
     };
 
+    static constexpr std::size_t kSlotAlign =
+        alignof(T) > alignof(void*) ? alignof(T) : alignof(void*);
+    static constexpr std::size_t kSlotSize =
+        ((sizeof(T) > sizeof(void*) ? sizeof(T) : sizeof(void*)) + alignof(T) - 1) &
+        ~(alignof(T) - 1);
+    static constexpr std::size_t kMinSegSpan = 65536;  // 64 KiB
+    static constexpr std::size_t kMinSlotsPerSeg =
+        kSlotSize <= 4096 ? 64 : (kSlotSize <= 65536 ? 8 : 1);
+    static constexpr std::size_t kHeaderReserve =
+        (256 + kSlotAlign - 1) & ~(kSlotAlign - 1);
+    static constexpr std::size_t kSegSpan =
+        bhcpp_bits::bit_ceil(
+            (kHeaderReserve + kMinSlotsPerSeg * kSlotSize) > kMinSegSpan
+                ? (kHeaderReserve + kMinSlotsPerSeg * kSlotSize)
+                : kMinSegSpan);
+    static constexpr std::uintptr_t kSegMask = ~(static_cast<std::uintptr_t>(kSegSpan) - 1);
+    static constexpr std::size_t kDataOffset = kHeaderReserve;
+    static constexpr std::uint32_t kSegCapacity =
+        static_cast<std::uint32_t>((kSegSpan - kDataOffset) / kSlotSize);
+
+    // Unique thread owner IDs start at 1. Zero is reserved for an uninitialized
+    // thread's zero-init TLS slot so it can never match any segment's owner.
+    static constexpr std::uint64_t kAbandonedOwner = ~std::uint64_t{0};
+
+    // Fixed-size segment placed at offset 0 of a kSegSpan-aligned OS mapping.
+    // Three cache lines separate owner-local hot fields, cross-thread remote
+    // free stack, and read-mostly ownership/mapping metadata.
+    struct Segment {
+        static constexpr std::uint8_t kStateActive = 0;
+        static constexpr std::uint8_t kStatePartial = 1;
+        static constexpr std::uint8_t kStateFull = 2;
+        static constexpr std::uint8_t kStateAbandoned = 3;
+        static constexpr std::uint8_t kStateEmpty = 4;
+        static constexpr std::uint8_t kStateLocal = 5;
+
+        // Cache line 0: Owner-thread hot fields (no false sharing with remote frees).
+        void* localFree = nullptr;
+        unsigned char* bump = nullptr;
+        unsigned char* end = nullptr;
+        std::atomic<std::uint32_t> used{0};
+        std::uint32_t capacity = 0;
+        std::uint8_t state = kStateEmpty;
+        Segment* listPrev = nullptr;
+        Segment* listNext = nullptr;
+
+        // Cache line 1: Cross-thread remote free stack (only touched by remote frees / harvest).
+        alignas(64) std::atomic<void*> remoteFree{nullptr};
+        std::atomic<std::uint32_t> remoteCount{0};
+        std::atomic<unsigned char> purged{0};  // 0 = active, 1 = purged, 2 = restoring
+        void* remotePending = nullptr;  // owner-only detached remainder
+
+        // Cache line 2: Read-mostly ownership and mapping metadata.
+        alignas(64) std::atomic<std::uint64_t> owner{kAbandonedOwner};
+        SegmentedObjectPool* pool = nullptr;
+        bh_pool::detail::OSPageAllocator::Mapping mapping{};
+        Segment* allPrev = nullptr;
+        Segment* allNext = nullptr;
+        Segment* emptyPrev = nullptr;
+        Segment* emptyNext = nullptr;
+        std::uint64_t becameEmptyMs = 0;
+        std::uint32_t domainIndex = 0;
+        std::uint32_t numaNode = 0;
+        std::uint32_t ownerShard = 0;
+        bool isSentinel = false;
+        bool isLocalPool = false;
+
+        Segment() = default;
+        explicit Segment(bool sentinel) noexcept : isSentinel(sentinel) {}
+
+        unsigned char* data() noexcept {
+            return reinterpret_cast<unsigned char*>(this) + kDataOffset;
+        }
+        const unsigned char* data() const noexcept {
+            return reinterpret_cast<const unsigned char*>(this) + kDataOffset;
+        }
+        void initFresh(std::uint32_t cap) noexcept {
+            localFree = nullptr;
+            remotePending = nullptr;
+            bump = data();
+            end = bump + static_cast<std::size_t>(cap) * kSlotSize;
+            used.store(0, std::memory_order_relaxed);
+            capacity = cap;
+        }
+    };
+    static_assert(sizeof(Segment) <= kHeaderReserve, "Segment header exceeds kHeaderReserve");
+
+    static Segment* segmentFromPtr(void* slot) noexcept {
+        return reinterpret_cast<Segment*>(reinterpret_cast<std::uintptr_t>(slot) & kSegMask);
+    }
+
+    static Segment& emptySentinel() noexcept {
+        static Segment sentinel(true);
+        return sentinel;
+    }
+
 public:
     using value_type = T;
     using HugePageSize = SegmentedObjectPoolHugePageSize;
@@ -232,13 +294,16 @@ public:
 
     static constexpr std::size_t kDefaultShards = segmented_pool_detail::kDefaultShards;
     static constexpr std::size_t kMaxShards = segmented_pool_detail::kMaxShards;
+    static constexpr std::size_t kSegmentSpan = kSegSpan;
+    static constexpr std::size_t kSlotsPerSegment = kSegCapacity;
+    static constexpr std::size_t kObjectOverheadBytes = 0;
 
     static constexpr bool supportsNuma() noexcept {
         return multi_platforms::supports_numa();
     }
 
     static std::uint32_t numaNodeCount() noexcept {
-        return multi_platforms::numa_node_count();
+        return bh_pool::detail::OSPageAllocator::numaNodes();
     }
 
     static std::size_t recommendedShardCount(std::size_t threadCount = 0) noexcept {
@@ -250,7 +315,7 @@ public:
     }
 
     static constexpr bool supportsHugePages() noexcept {
-        return block_pool_detail::hasHugeTLB;
+        return segmented_pool_detail::hasHugeTLB();
     }
 
     static constexpr std::size_t traitShardCount() noexcept {
@@ -285,9 +350,6 @@ public:
         return cfg;
     }
 
-    // Configure per-type defaults (huge pages, huge page size, shard count, NUMA policy, and scope).
-    // Returns true if huge pages are active (or not requested), false if huge pages were requested
-    // on a platform without HugeTLB support.
     static bool configure(const Config& config) {
         if (config.hugePageSize != HugePageSize::MiB2 &&
             config.hugePageSize != HugePageSize::GiB1) {
@@ -300,22 +362,16 @@ public:
         if (!supportsNuma()) {
             effective.numaPolicy = NumaPolicy::Off;
         }
-        block_pool_detail::NumaHugePageArenaSet* arenaSet = nullptr;
         bool hugeOk = true;
-        if (effective.useHugePages) {
-            arenaSet = segmented_pool_detail::sharedHugePageArenaSet(effective.hugePageSize);
-            if (!arenaSet) {
-                effective.useHugePages = false;
-                hugeOk = false;
-            }
+        if (effective.useHugePages && !supportsHugePages()) {
+            effective.useHugePages = false;
+            hugeOk = false;
         }
         auto& state = typeConfigState();
         LockGuard g(state.lock);
         state.config = effective;
-        state.arenaSet = arenaSet;
-        // Also update the global singleton if it has already been constructed.
         if (auto* globalPool = globalInstancePtr().load(std::memory_order_acquire)) {
-            globalPool->applyHugePageConfig(effective.useHugePages, effective.hugePageSize, arenaSet);
+            globalPool->applyHugePageConfig(effective.useHugePages, effective.hugePageSize);
             globalPool->applyShardCountConfig(effective.shardCount);
             globalPool->setNumaPolicy(effective.numaPolicy);
         }
@@ -332,7 +388,6 @@ public:
         return currentConfig().numaPolicy;
     }
 
-    // Configure shard count specifically for type T (0 restores following the global default).
     static std::size_t setDefaultShardCount(std::size_t shardCount) {
         auto cfg = currentConfig();
         cfg.shardCount = shardCount > 0
@@ -371,22 +426,15 @@ public:
     }
 
     inline static SegmentedObjectPool& instance() {
-        // Static caches can outlive a lazily initialized per-type pool.
-        // Match SegmentedShared: keep singleton storage until process exit.
-        // Explicitly constructed pools still release their segments via RAII.
         static auto* const inst = [] {
-            auto* pool = new SegmentedObjectPool(currentConfig());
-            if (pool->shardCtrl_) {
-                pool->shardCtrl_->useTlsCache = true;
-            }
+            auto* pool = bh_pool::detail::OSPageAllocator::create<SegmentedObjectPool>(currentConfig());
+            pool->isGlobal_ = true;
             globalInstancePtr().store(pool, std::memory_order_release);
             return pool;
         }();
         return *inst;
     }
 
-    // Thread-local pool for lock-free per-thread allocation of T.
-    // Objects allocated from this pool must be destroyed on the same thread before thread exit.
     inline static SegmentedObjectPool& thread_local_instance() {
         thread_local SegmentedObjectPool inst(ThreadLocalTag{}, currentConfig());
         return inst;
@@ -401,64 +449,43 @@ public:
     }
 
     explicit SegmentedObjectPool(const Config& config)
-        : shardCtrl_(std::make_unique<ShardControl>(
+        : ctrl_(bh_pool::detail::OSPageAllocator::create<Control>(
               config.shardCount > 0
                   ? segmented_pool_detail::normalizeShardCount(config.shardCount)
                   : 0)),
-          pages_per_segment_base_(compute_min_pages(config.minPagesPerSegment)),
-          growth_factor_(static_cast<float>(config.growth > 1.0 ? config.growth : 1.0)),
           huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)),
+          use_huge_pages_(config.useHugePages && supportsHugePages()),
           numa_policy_(static_cast<std::uint8_t>(
-              supportsNuma() ? config.numaPolicy : NumaPolicy::Off)) {
-        if (config.useHugePages) {
-            auto* arenaSet = segmented_pool_detail::sharedHugePageArenaSet(config.hugePageSize);
-            if (arenaSet) {
-                huge_arena_set_.store(arenaSet, std::memory_order_release);
-            }
-        }
-    }
+              supportsNuma() ? config.numaPolicy : NumaPolicy::Off)) {}
 
-    explicit SegmentedObjectPool(std::size_t min_pages_per_segment = 0,
-                                 double growth = 1.0,
+    explicit SegmentedObjectPool(std::size_t /*min_pages_per_segment*/ = 0,
+                                 double /*growth*/ = 1.0,
                                  std::size_t shardCount = 0)
-        : shardCtrl_(std::make_unique<ShardControl>(
+        : ctrl_(bh_pool::detail::OSPageAllocator::create<Control>(
               effectiveInitialShardCount(shardCount) > 0
                   ? segmented_pool_detail::normalizeShardCount(
                         effectiveInitialShardCount(shardCount))
                   : 0)),
-          pages_per_segment_base_(compute_min_pages(min_pages_per_segment)),
-          growth_factor_(static_cast<float>(growth > 1.0 ? growth : 1.0)),
           huge_page_size_(static_cast<std::uint8_t>(SegmentedObjectPoolTraits<T>::huge_page_size)),
-          numa_policy_(static_cast<std::uint8_t>(traitNumaPolicy())) {
-        if constexpr (SegmentedObjectPoolTraits<T>::use_huge_pages) {
-            auto* arenaSet = segmented_pool_detail::sharedHugePageArenaSet(
-                SegmentedObjectPoolTraits<T>::huge_page_size);
-            if (arenaSet) {
-                huge_arena_set_.store(arenaSet, std::memory_order_release);
-            }
-        }
-    }
+          use_huge_pages_(SegmentedObjectPoolTraits<T>::use_huge_pages && supportsHugePages()),
+          numa_policy_(static_cast<std::uint8_t>(traitNumaPolicy())) {}
 
-    // Configured maximum shard limit (kShards ceiling) for this pool.
     std::size_t shardCount() const noexcept {
-        if (!shardCtrl_) return 1;
+        if (!ctrl_) return 1;
         return maxShardLimit();
     }
 
-    // Number of shards actually materialized on demand due to contention so far.
     std::size_t activeShardCount() const noexcept {
-        if (!shardCtrl_) return 0;
-        return shardCtrl_->activeShards.load(std::memory_order_acquire);
+        if (!ctrl_) return 0;
+        return ctrl_->activeDomains.load(std::memory_order_acquire);
     }
 
-    // Dynamically adjusts shard limit for this pool instance (rounded up to a power of two
-    // within [1, kMaxShards]; 0 selects recommendedShardCount()). Safe to call concurrently.
     std::size_t setShardCount(std::size_t shardCount) noexcept {
-        if (!shardCtrl_) return 1;
+        if (!ctrl_) return 1;
         const std::size_t normalized = shardCount == 0
             ? recommendedShardCount()
             : segmented_pool_detail::normalizeShardCount(shardCount);
-        shardCtrl_->localMaxShards.store(
+        ctrl_->localMaxShards.store(
             static_cast<std::uint8_t>(normalized), std::memory_order_release);
         return normalized;
     }
@@ -473,36 +500,41 @@ public:
     }
 
     bool setHugePages(bool enabled, HugePageSize size = HugePageSize::MiB2) {
-        block_pool_detail::NumaHugePageArenaSet* arenaSet = nullptr;
-        if (enabled) {
-            arenaSet = segmented_pool_detail::sharedHugePageArenaSet(size);
-            if (!arenaSet) return false;
-        }
-        applyHugePageConfig(enabled, size, arenaSet);
+        if (enabled && !supportsHugePages()) return false;
+        applyHugePageConfig(enabled, size);
         return true;
     }
 
     bool usingHugePages() const noexcept {
-        return huge_arena_set_.load(std::memory_order_acquire) != nullptr;
+        return use_huge_pages_.load(std::memory_order_acquire);
     }
 
     HugePageSize hugePageSize() const noexcept {
-        return static_cast<HugePageSize>(huge_page_size_);
+        return static_cast<HugePageSize>(huge_page_size_.load(std::memory_order_relaxed));
     }
 
-    ~SegmentedObjectPool() { clear(); }
+    ~SegmentedObjectPool() {
+        clear();
+        if (ctrl_) {
+            bh_pool::detail::OSPageAllocator::destroy(ctrl_);
+            ctrl_ = nullptr;
+        }
+    }
     SegmentedObjectPool(const SegmentedObjectPool&) = delete;
     SegmentedObjectPool& operator=(const SegmentedObjectPool&) = delete;
 
+    // =============================================================
+    // Single-threaded / ThreadLocal pool API (0 atomics, 0 locks)
+    // =============================================================
     template <class... Args>
     T* allocate(Args&&... args) {
-        auto* slot = takeSlot();
+        auto* slot = takeSlotLocal();
         try {
             auto* object = new (slot) T(std::forward<Args>(args)...);
             object->mark_in_use();
             return object;
         } catch (...) {
-            if (auto* victim = returnSlot(slot)) destroySegment(victim);
+            returnSlotLocal(slot);
             throw;
         }
     }
@@ -510,155 +542,238 @@ public:
     void deallocate(T* object) noexcept {
         if (!object) return;
         object->~T();
-        if (auto* victim = returnSlot(object)) destroySegment(victim);
+        returnSlotLocal(object);
     }
 
     T* allocate_storage() {
-        return static_cast<T*>(takeSlot());
+        return static_cast<T*>(takeSlotLocal());
     }
 
     void deallocate_storage(T* slot) noexcept {
         if (!slot) return;
-        if (auto* victim = returnSlot(slot)) destroySegment(victim);
+        returnSlotLocal(slot);
     }
 
-    // Raw slots let allocate_shared construct and destroy its control block
-    // outside the pool lock, including callbacks that may re-enter this pool.
-    T* atomic_allocate_storage() {
-        if (!shardCtrl_) {
-            LockGuard g(lock_);
-            return static_cast<T*>(takeSlot());
-        }
-        const auto& context = bh_pool::poolThreadContext();
-        const auto mode = shardCtrl_->useTlsCache && context.bound
-            ? bh_pool::poolLocalityMode() : bh_pool::PoolLocalityMode::Legacy;
-        if (mode != bh_pool::PoolLocalityMode::Legacy) {
-            if (mode == bh_pool::PoolLocalityMode::LocalCache) {
-                auto* owner = LocalCache::owner(this, &returnCached, context.localShardId);
-                if (owner) {
-                    void* slot = nullptr;
-                    // The owner already pins this lane. Resolve its shared
-                    // shard only on refill or when collecting diagnostics.
-                    if (LocalCache::pop(owner, 0, slot)) {
-#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-                        return recordLocalAllocation(localShard(context), slot);
-#else
-                        return static_cast<T*>(slot);
-#endif
-                    }
-                    auto* shard = localShard(context);
-                    if (!shard->lock.try_lock()) {
-                        if (auto* borrowed = tryBorrow(context)) return borrowed;
-                        shard->lock.lock();
-                    }
-                    LockGuard g(shard->lock, SmartLock::adopt);
-                    typename LocalCache::Reservation reservation{owner, 0};
-                    for (std::size_t i = 0; i < LocalCache::refill(0); ++i) {
-                        void* reserved = takeSlotFromShard(*shard);
-                        setSlotOwner(reserved, reinterpret_cast<std::uintptr_t>(owner));
-                        reservation.push(reserved);
-                    }
-                    (void)LocalCache::pop(owner, 0, slot);
-                    return recordLocalAllocation(shard, slot);
+    // 批量原始槽位分配（单线程 / ThreadLocal 池）
+    // Batch raw slot allocation (single-threaded / ThreadLocal pool).
+    // maximizeFragmentReuse 为 true（默认）时优先排空 localFree 复用碎片槽位，避免提前创建新段；
+    // 为 false 时在 bump 剩余空间足够时优先连续切出。
+    // When maximizeFragmentReuse is true (default), drains localFree first to reuse fragmented slots;
+    // when false, prefers a contiguous slice from bump..end when available.
+    std::size_t allocSlotsBatch(T** out, std::size_t count,
+                                           bool maximizeFragmentReuse = true) {
+        if (!out || count == 0) return 0;
+        std::size_t done = 0;
+        try {
+            while (done < count) {
+                Segment* seg = activeSeg_;
+                if (seg->isSentinel) {
+                    out[done++] = static_cast<T*>(takeSlotLocalSlow());
+                    continue;
+                }
+                const std::size_t taken =
+                    fillFromSegment(seg, out + done, count - done, maximizeFragmentReuse);
+                if (taken > 0) {
+                    live_count_ += static_cast<std::uint32_t>(taken);
+                    done += taken;
+                } else {
+                    out[done++] = static_cast<T*>(takeSlotLocalSlow());
                 }
             }
-            Shard* shard = localShard(context);
-            if (!shard->lock.try_lock()) {
-                if (auto* borrowed = tryBorrow(context)) return borrowed;
-                shard->lock.lock();
-            }
-            LockGuard g(shard->lock, SmartLock::adopt);
-            void* slot = takeSlotFromShard(*shard);
-            // Direct topology allocations have no cache owner. Record the
-            // original CPU even if the freeing thread changes mode or unbinds.
-            setSlotOwner(slot, (shard->ownerShard << 1) | 1);
-            return recordLocalAllocation(shard, slot);
+        } catch (...) {
+            if (done > 0) deallocSlotsBatch(out, done);
+            throw;
         }
-        if (shardCtrl_->useTlsCache) {
-            auto& cache = tlsCache();
-            const std::uint32_t epoch = shardCtrl_->clearEpoch.load(std::memory_order_acquire);
-            if (cache.epoch != epoch) {
-                cache.count = 0;
-                cache.epoch = epoch;
-            }
-            if (cache.count > 0) {
-                return static_cast<T*>(cache.slots[--cache.count]);
-            }
-            cache.owner = this;
-            cache.epoch = epoch;
-            refillTlsCache(cache);
-            if (cache.count > 0) {
-                return static_cast<T*>(cache.slots[--cache.count]);
-            }
-        }
-        return static_cast<T*>(atomicTakeFromShards());
+        return done;
     }
 
-    void atomic_deallocate_storage(T* slot) noexcept {
+    // Batch raw storage release (single-threaded / ThreadLocal pool).
+    // Coalesces consecutive slots belonging to the same segment into a single splice.
+    void deallocSlotsBatch(T* const* ptrs, std::size_t count) noexcept {
+        if (!ptrs || count == 0) return;
+        Segment* runSeg = nullptr;
+        void* runHead = nullptr;
+        void* runTail = nullptr;
+        std::uint32_t runCount = 0;
+        auto flushRun = [this, &runSeg, &runHead, &runTail, &runCount]() noexcept {
+            if (!runSeg) return;
+            std::memcpy(runTail, &runSeg->localFree, sizeof(void*));
+            runSeg->localFree = runHead;
+            const std::uint32_t cur = runSeg->used.load(std::memory_order_relaxed);
+            const std::uint32_t newUsed = cur >= runCount ? cur - runCount : 0;
+            runSeg->used.store(newUsed, std::memory_order_relaxed);
+            live_count_ = live_count_ >= runCount ? live_count_ - runCount : 0;
+            if (newUsed == 0 && runSeg != activeSeg_) {
+                if (runSeg->state == Segment::kStatePartial) unlinkList(localPartialHead_, runSeg);
+                linkEmpty(emptyHead_, emptyTail_, empty_count_, runSeg, poolNowMs());
+                if (policy_.autoReclaimOnRelease && empty_count_ > policy_.maxIdleSegments) {
+                    Segment* victim = emptyHead_;
+                    if (victim && victim->used.load(std::memory_order_relaxed) == 0) {
+                        unlinkEmpty(emptyHead_, emptyTail_, empty_count_, victim);
+                        unlinkAll(localSegHead_, victim);
+                        if (local_seg_count_ > 0) --local_seg_count_;
+                        ++reclaimed_segments_;
+                        reclaimed_bytes_ += kSegSpan;
+                        auto mapping = victim->mapping;
+                        bh_pool::detail::OSPageAllocator::unmap(mapping);
+                    }
+                }
+            } else if (runSeg->state == Segment::kStateFull) {
+                runSeg->state = Segment::kStatePartial;
+                linkList(localPartialHead_, runSeg);
+            }
+            runSeg = nullptr;
+            runHead = nullptr;
+            runTail = nullptr;
+            runCount = 0;
+        };
+        for (std::size_t i = 0; i < count; ++i) {
+            T* slot = ptrs[i];
+            if (!slot) continue;
+            Segment* seg = segmentFromPtr(slot);
+            if (seg != runSeg) {
+                flushRun();
+                runSeg = seg;
+                runHead = runTail = slot;
+                runCount = 1;
+            } else {
+                std::memcpy(static_cast<void*>(slot), &runHead, sizeof(void*));
+                runHead = slot;
+                ++runCount;
+            }
+        }
+        flushRun();
+    }
+
+    template <class... Args>
+    std::size_t allocObjectsBatch(T** out, std::size_t count,
+                                    bool maximizeFragmentReuse = true,
+                                    const Args&... args) {
+        const std::size_t got = allocSlotsBatch(out, count, maximizeFragmentReuse);
+        std::size_t constructed = 0;
+        try {
+            for (; constructed < got; ++constructed) {
+                auto* obj = new (out[constructed]) T(args...);
+                obj->mark_in_use();
+            }
+        } catch (...) {
+            for (std::size_t i = 0; i < constructed; ++i) out[i]->~T();
+            deallocSlotsBatch(out, got);
+            throw;
+        }
+        return got;
+    }
+
+    template <std::size_t N, class... Args>
+    std::size_t allocObjectsBatch(std::array<T*, N>& out,
+                                    bool maximizeFragmentReuse = true,
+                                    const Args&... args) {
+        return allocObjectsBatch(out.data(), N, maximizeFragmentReuse, args...);
+    }
+
+    template <class... Args>
+    std::size_t allocObjectsBatch(PooledVector<T*>& out, std::size_t count,
+                                  bool maximizeFragmentReuse = true,
+                                  const Args&... args) {
+        out.clear();
+        if (count == 0) return 0;
+        out.reserve(count);
+        static constexpr std::size_t kChunk = 64;
+        T* chunk[kChunk];
+        std::size_t done = 0;
+        try {
+            while (done < count) {
+                const std::size_t n = std::min(count - done, kChunk);
+                const std::size_t got = allocObjectsBatch(chunk, n, maximizeFragmentReuse, args...);
+                for (std::size_t i = 0; i < got; ++i) out.push_back(chunk[i]);
+                done += got;
+                if (got < n) break;
+            }
+        } catch (...) {
+            deallocObjectsBatch(out);
+            throw;
+        }
+        return done;
+    }
+
+    void deallocObjectsBatch(T* const* ptrs, std::size_t count) noexcept {
+        if (!ptrs || count == 0) return;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ptrs[i]) ptrs[i]->~T();
+        }
+        deallocSlotsBatch(ptrs, count);
+    }
+
+    template <std::size_t N>
+    void deallocObjectsBatch(std::array<T*, N>& ptrs) noexcept {
+        deallocObjectsBatch(ptrs.data(), N);
+        ptrs.fill(nullptr);
+    }
+
+    void deallocObjectsBatch(PooledVector<T*>& ptrs) noexcept {
+        deallocObjectsBatch(ptrs.data(), ptrs.size());
+        ptrs.clear();
+    }
+
+    // =============================================================
+    // Multi-threaded API:
+    //   Global singleton: TLS exclusive active Segment (~3-4 insns, 0 atomics, 0 locks)
+    //   Cross-thread free: bitmask O(1) segment lookup + lock-free remoteFree CAS
+    // =============================================================
+    T* atomic_allocate_storage() {
+        if (__builtin_expect(isGlobal_, 1)) {
+            return atomic_allocate_storage_global();
+        }
+        if (!ctrl_) {
+            LockGuard g(lock_);
+            return static_cast<T*>(takeSlotLocal());
+        }
+        return static_cast<T*>(explicitAtomicAllocate());
+    }
+
+    static inline T* atomic_allocate_storage_global() {
+        Segment* seg = hotTls_.active;
+        if (__builtin_expect(seg != nullptr, 1)) {
+            void* p = seg->localFree;
+            if (__builtin_expect(p != nullptr, 1)) {
+                std::memcpy(&seg->localFree, p, sizeof(void*));
+                seg->used.store(seg->used.load(std::memory_order_relaxed) + 1,
+                                std::memory_order_relaxed);
+                return static_cast<T*>(p);
+            }
+            if (__builtin_expect(seg->bump < seg->end, 1)) {
+                p = seg->bump;
+                seg->bump += kSlotSize;
+                seg->used.store(seg->used.load(std::memory_order_relaxed) + 1,
+                                std::memory_order_relaxed);
+                return static_cast<T*>(p);
+            }
+        }
+        return instance().slowGlobalAllocate();
+    }
+
+    inline void atomic_deallocate_storage(T* slot) noexcept {
         if (!slot) return;
-        if (!shardCtrl_) {
-            Segment* victim = nullptr;
-            {
-                LockGuard g(lock_);
-                victim = returnSlot(slot);
-            }
-            if (victim) destroySegment(victim);
+        Segment* seg = segmentFromPtr(slot);
+        if (__builtin_expect(
+                seg->owner.load(std::memory_order_relaxed) == hotTls_.ownerId, 1)) {
+            freeLocalSlot(seg, slot);
             return;
         }
-        if (shardCtrl_->useTlsCache) {
-            const auto tag = slotOwner(slot);
-            if (tag & 1) {
-                returnLocalSlot(slot, tag >> 1, false);
-                return;
-            }
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-            // Every slot leaving a singleton shard has a tag, including
-            // index zero. Non-singleton pools never enter this branch.
-            assert(tag != 0);
-            if (!(tag & kLegacyTag)) {
-#else
-            if (tag) {
-#endif
-                auto* owner = reinterpret_cast<typename LocalCache::Owner*>(tag);
-#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-                auto* local = shardCtrl_->localShards.load(std::memory_order_acquire);
-                auto* shard = local->slots[owner->shard].load(std::memory_order_acquire);
-                const auto& context = bh_pool::poolThreadContext();
-                shard->counters.releases.fetch_add(1, std::memory_order_relaxed);
-                if (owner != LocalCache::current() &&
-                    (!context.bound || context.localShardId != owner->shard))
-                    shard->counters.remoteFrees.fetch_add(1, std::memory_order_relaxed);
-#endif
-                LocalCache::recycle(owner, 0, slot);
-                return;
-            }
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-            // Legacy slots stay in the unbound TLS stack until overflow or exit.
-#else
-            // Zero denotes legacy storage, even in a mixed-mode process.
-#endif
-            auto& cache = tlsCache();
-            const std::uint32_t epoch = shardCtrl_->clearEpoch.load(std::memory_order_acquire);
-            if (cache.epoch != epoch) {
-                cache.count = 0;
-                cache.epoch = epoch;
-            }
-            cache.owner = this;
-            if (cache.count < kTlsMax) {
-                cache.slots[cache.count++] = slot;
-                return;
-            }
-            flushTlsBatch(cache, kTlsBatch);
-            cache.slots[cache.count++] = slot;
-            return;
-        }
-        atomicReturnToShards(slot);
+        freeRemoteSlot(seg, slot);
     }
 
-    // =============================================================
-    // 🔒 线程安全 API（L2 分片锁 + L3 全局单例 TLS 批量栈）
-    // Construct and destroy outside the pool lock to avoid re-entrancy deadlocks.
-    // =============================================================
+    static inline void atomic_deallocate_storage_global(T* slot) noexcept {
+        if (!slot) return;
+        Segment* seg = segmentFromPtr(slot);
+        if (__builtin_expect(
+                seg->owner.load(std::memory_order_relaxed) == hotTls_.ownerId, 1)) {
+            freeLocalSlot(seg, slot);
+            return;
+        }
+        freeRemoteSlot(seg, slot);
+    }
+
     template <class... Args>
     T* atomic_allocate(Args&&... args) {
         void* slot = atomic_allocate_storage();
@@ -678,14 +793,249 @@ public:
         atomic_deallocate_storage(p);
     }
 
-    void flushCurrentPoolCache() noexcept { LocalCache::flushCurrent(this); }
+    // 批量原始槽位分配（线程安全 / Thread-safe）
+    // Batch raw slot allocation (thread-safe).
+    // maximizeFragmentReuse 为 true（默认）时优先排空 localFree 复用碎片槽位，避免提前创建新段。
+    // When maximizeFragmentReuse is true (default), drains localFree first to reuse fragmented slots.
+    std::size_t atomicAllocSlotsBatch(T** out, std::size_t count,
+                                                 bool maximizeFragmentReuse = true) {
+        if (__builtin_expect(isGlobal_, 1)) {
+            return atomicAllocSlotsBatchGlobal(out, count, maximizeFragmentReuse);
+        }
+        if (!out || count == 0) return 0;
+        if (!ctrl_) {
+            LockGuard g(lock_);
+            return allocSlotsBatch(out, count, maximizeFragmentReuse);
+        }
+        std::size_t done = 0;
+        try {
+            while (done < count) {
+                out[done++] = static_cast<T*>(explicitAtomicAllocate());
+            }
+        } catch (...) {
+            if (done > 0) atomicFreeSlotsBatch(out, done);
+            throw;
+        }
+        return done;
+    }
+
+    static std::size_t atomicAllocSlotsBatchGlobal(T** out, std::size_t count,
+                                                             bool maximizeFragmentReuse = true) {
+        if (!out || count == 0) return 0;
+        auto& tls = hotTls_;
+        std::size_t done = 0;
+        try {
+            while (done < count) {
+                Segment* seg = tls.active;
+                if (__builtin_expect(seg != nullptr, 1)) {
+                    const std::size_t taken =
+                        fillFromSegment(seg, out + done, count - done, maximizeFragmentReuse);
+                    if (__builtin_expect(taken > 0, 1)) {
+                        done += taken;
+                        continue;
+                    }
+                }
+                out[done++] = instance().slowGlobalAllocate();
+            }
+        } catch (...) {
+            if (done > 0) atomicFreeSlotsBatchGlobal(out, done);
+            throw;
+        }
+        return done;
+    }
+
+    inline void atomicFreeSlotsBatch(T* const* ptrs, std::size_t count) noexcept {
+        atomicFreeSlotsBatchGlobal(ptrs, count);
+    }
+
+    // 批量原始槽位释放（线程安全 / Thread-safe）
+    // Batch raw slot release (thread-safe).
+    // 按连续同段归并（全寄存器驻留，无栈表初始化与访存开销）：
+    //   - 本地段：一次 O(1) 拼接至 localFree + 一次 used 更新
+    //   - 远端段：单次无锁 CAS 挂入 remoteFree + 一次 remoteCount add
+    // Coalesces consecutive same-segment slots (fully register-resident, zero stack table overhead):
+    //   - local segment: single O(1) splice onto localFree + single used update
+    //   - remote segment: single lock-free CAS onto remoteFree + single remoteCount add
+    static void atomicFreeSlotsBatchGlobal(T* const* ptrs, std::size_t count) noexcept {
+        if (!ptrs || count == 0) return;
+        const std::uint64_t myId = hotTls_.ownerId;
+        Segment* runSeg = nullptr;
+        void* runHead = nullptr;
+        void* runTail = nullptr;
+        std::uint32_t runCount = 0;
+
+        auto flushRun = [myId, &runSeg, &runHead, &runTail, &runCount]() noexcept {
+            if (!runSeg) return;
+            if (__builtin_expect(
+                    runSeg->owner.load(std::memory_order_relaxed) == myId, 1)) {
+                std::memcpy(runTail, &runSeg->localFree, sizeof(void*));
+                runSeg->localFree = runHead;
+                const std::uint32_t cur = runSeg->used.load(std::memory_order_relaxed);
+                const std::uint32_t newUsed = cur >= runCount ? cur - runCount : 0;
+                runSeg->used.store(newUsed, std::memory_order_relaxed);
+                if (runSeg->isLocalPool) {
+                    if (runSeg->pool) {
+                        auto* pool = runSeg->pool;
+                        pool->live_count_ =
+                            pool->live_count_ >= runCount ? pool->live_count_ - runCount : 0;
+                        if (newUsed == 0 && runSeg != pool->activeSeg_) {
+                            if (runSeg->state == Segment::kStatePartial)
+                                unlinkList(pool->localPartialHead_, runSeg);
+                            linkEmpty(pool->emptyHead_, pool->emptyTail_, pool->empty_count_,
+                                      runSeg, poolNowMs());
+                            if (pool->policy_.autoReclaimOnRelease &&
+                                pool->empty_count_ > pool->policy_.maxIdleSegments) {
+                                Segment* victim = pool->emptyHead_;
+                                if (victim && victim->used.load(std::memory_order_relaxed) == 0) {
+                                    unlinkEmpty(pool->emptyHead_, pool->emptyTail_,
+                                                pool->empty_count_, victim);
+                                    unlinkAll(pool->localSegHead_, victim);
+                                    if (pool->local_seg_count_ > 0) --pool->local_seg_count_;
+                                    ++pool->reclaimed_segments_;
+                                    pool->reclaimed_bytes_ += kSegSpan;
+                                    auto mapping = victim->mapping;
+                                    bh_pool::detail::OSPageAllocator::unmap(mapping);
+                                }
+                            }
+                        } else if (runSeg->state == Segment::kStateFull) {
+                            runSeg->state = Segment::kStatePartial;
+                            linkList(pool->localPartialHead_, runSeg);
+                        }
+                    }
+                } else if (__builtin_expect(runSeg != hotTls_.active, 0)) {
+                    freeLocalSlotSlow(runSeg, newUsed);
+                }
+            } else {
+#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
+                // Publishing can allow immediate harvesting and unmapping.
+                // Finish all segment accesses before the successful CAS.
+                runSeg->remoteCount.fetch_add(runCount, std::memory_order_relaxed);
+                if (runSeg->pool && runSeg->pool->ctrl_) {
+                    const std::size_t slotIdx = runSeg->domainIndex % kMaxDomains;
+                    if (auto* d = runSeg->pool->ctrl_->domains[slotIdx].load(std::memory_order_acquire)) {
+                        d->counters.releases.fetch_add(runCount, std::memory_order_relaxed);
+                        d->counters.remoteFrees.fetch_add(runCount, std::memory_order_relaxed);
+                    }
+                }
+#endif
+                void* head = runSeg->remoteFree.load(std::memory_order_relaxed);
+                do {
+                    std::memcpy(runTail, &head, sizeof(void*));
+                } while (!runSeg->remoteFree.compare_exchange_weak(
+                    head, runHead, std::memory_order_release, std::memory_order_relaxed));
+            }
+            runSeg = nullptr;
+            runHead = nullptr;
+            runTail = nullptr;
+            runCount = 0;
+        };
+
+        for (std::size_t i = 0; i < count; ++i) {
+            T* slot = ptrs[i];
+            if (!slot) continue;
+            Segment* seg = segmentFromPtr(slot);
+            if (__builtin_expect(seg == runSeg, 1)) {
+                std::memcpy(static_cast<void*>(slot), &runHead, sizeof(void*));
+                runHead = slot;
+                ++runCount;
+            } else {
+                flushRun();
+                runSeg = seg;
+                runHead = runTail = slot;
+                runCount = 1;
+            }
+        }
+        flushRun();
+    }
+
+    template <class... Args>
+    std::size_t atomicAllocObjectsBatch(T** out, std::size_t count,
+                                          bool maximizeFragmentReuse = true,
+                                          const Args&... args) {
+        const std::size_t got =
+            atomicAllocSlotsBatch(out, count, maximizeFragmentReuse);
+        std::size_t constructed = 0;
+        try {
+            for (; constructed < got; ++constructed) {
+                auto* obj = new (out[constructed]) T(args...);
+                obj->mark_in_use();
+            }
+        } catch (...) {
+            for (std::size_t i = 0; i < constructed; ++i) out[i]->~T();
+            atomicFreeSlotsBatch(out, got);
+            throw;
+        }
+        return got;
+    }
+
+    template <std::size_t N, class... Args>
+    std::size_t atomicAllocObjectsBatch(std::array<T*, N>& out,
+                                          bool maximizeFragmentReuse = true,
+                                          const Args&... args) {
+        return atomicAllocObjectsBatch(out.data(), N, maximizeFragmentReuse, args...);
+    }
+
+    template <class... Args>
+    std::size_t atomicAllocObjectsBatch(PooledVector<T*>& out, std::size_t count,
+                                        bool maximizeFragmentReuse = true,
+                                        const Args&... args) {
+        out.clear();
+        if (count == 0) return 0;
+        out.reserve(count);
+        static constexpr std::size_t kChunk = 64;
+        T* chunk[kChunk];
+        std::size_t done = 0;
+        try {
+            while (done < count) {
+                const std::size_t n = std::min(count - done, kChunk);
+                const std::size_t got =
+                    atomicAllocObjectsBatch(chunk, n, maximizeFragmentReuse, args...);
+                for (std::size_t i = 0; i < got; ++i) out.push_back(chunk[i]);
+                done += got;
+                if (got < n) break;
+            }
+        } catch (...) {
+            atomicFreeObjectsBatch(out);
+            throw;
+        }
+        return done;
+    }
+
+    void atomicFreeObjectsBatch(T* const* ptrs, std::size_t count) noexcept {
+        if (!ptrs || count == 0) return;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ptrs[i]) ptrs[i]->~T();
+        }
+        atomicFreeSlotsBatch(ptrs, count);
+    }
+
+    template <std::size_t N>
+    void atomicFreeObjectsBatch(std::array<T*, N>& ptrs) noexcept {
+        atomicFreeObjectsBatch(ptrs.data(), N);
+        ptrs.fill(nullptr);
+    }
+
+    void atomicFreeObjectsBatch(PooledVector<T*>& ptrs) noexcept {
+        atomicFreeObjectsBatch(ptrs.data(), ptrs.size());
+        ptrs.clear();
+    }
+
+    // Abandon this thread's owned segments back to their L3/NUMA domain pools.
+    void flushCurrentPoolCache() noexcept {
+        if (isGlobal_) {
+            abandonGlobalTls();
+        }
+    }
 
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
     std::vector<bh_pool::PoolShardSample> localityStats() const {
         std::vector<bh_pool::PoolShardSample> result;
-        if (shardCtrl_) forEachLocalShard([&](Shard* s) {
-            result.push_back(s->counters.sample(s->ownerCluster));
-        });
+        if (!ctrl_) return result;
+        for (std::size_t i = 0; i < kMaxDomains; ++i) {
+            if (auto* d = ctrl_->domains[i].load(std::memory_order_acquire)) {
+                result.push_back(d->counters.sample(i));
+            }
+        }
         return result;
     }
 #endif
@@ -693,9 +1043,9 @@ public:
     void setReclaimPolicy(const PoolReclaimPolicy& policy) noexcept {
         LockGuard g(lock_);
         policy_ = policy;
-        if (shardCtrl_) {
-            shardCtrl_->autoReclaimMaxIdle.store(policy.maxIdleSegments, std::memory_order_relaxed);
-            shardCtrl_->autoReclaimEnabled.store(policy.autoReclaimOnRelease, std::memory_order_release);
+        if (ctrl_) {
+            ctrl_->autoReclaimMaxIdle.store(policy.maxIdleSegments, std::memory_order_relaxed);
+            ctrl_->autoReclaimEnabled.store(policy.autoReclaimOnRelease, std::memory_order_release);
         }
     }
 
@@ -707,31 +1057,26 @@ public:
     PoolStats stats() const noexcept {
         PoolStats out;
         out.liveObjects = live_count_;
-        out.totalSegments = static_cast<std::uint32_t>(sortedSegments_.size());
+        out.totalSegments = local_seg_count_;
         out.emptySegments = empty_count_;
         out.reclaimedSegments = reclaimed_segments_;
         out.reclaimedBytes = reclaimed_bytes_;
-        for (const Segment* seg : sortedSegments_) out.reservedBytes += seg->storageBytes;
-        if (shardCtrl_) {
-            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
-            for (std::size_t s = 0; s < upper; ++s) {
-                const auto* shard = shardCtrl_->shards[s].load(std::memory_order_acquire);
-                if (!shard) continue;
-                out.liveObjects += shard->liveCount;
-                out.totalSegments += static_cast<std::uint32_t>(shard->sortedSegments.size());
-                out.emptySegments += shard->emptyCount;
-                out.reclaimedSegments += shard->reclaimedSegments;
-                out.reclaimedBytes += shard->reclaimedBytes;
-                for (const Segment* seg : shard->sortedSegments) out.reservedBytes += seg->storageBytes;
+        out.reservedBytes = static_cast<std::uint64_t>(local_seg_count_) * kSegSpan;
+        if (ctrl_) {
+            for (std::size_t i = 0; i < kMaxDomains; ++i) {
+                auto* d = ctrl_->domains[i].load(std::memory_order_acquire);
+                if (!d) continue;
+                out.reclaimedSegments += d->reclaimedSegments.load(std::memory_order_relaxed);
+                out.reclaimedBytes += d->reclaimedBytes.load(std::memory_order_relaxed);
+                for (Segment* s = d->allHead; s; s = s->allNext) {
+                    const std::uint32_t u = s->used.load(std::memory_order_relaxed);
+                    const std::uint32_t r = s->remoteCount.load(std::memory_order_relaxed);
+                    out.liveObjects += (u > r) ? (u - r) : 0;
+                    ++out.totalSegments;
+                    out.reservedBytes += kSegSpan;
+                    if (s->state == Segment::kStateEmpty) ++out.emptySegments;
+                }
             }
-            forEachLocalShard([&](Shard* shard) {
-                out.liveObjects += shard->liveCount;
-                out.totalSegments += static_cast<std::uint32_t>(shard->sortedSegments.size());
-                out.emptySegments += shard->emptyCount;
-                out.reclaimedSegments += shard->reclaimedSegments;
-                out.reclaimedBytes += shard->reclaimedBytes;
-                for (const Segment* seg : shard->sortedSegments) out.reservedBytes += seg->storageBytes;
-            });
         }
         return out;
     }
@@ -740,35 +1085,29 @@ public:
         PoolStats out;
         {
             LockGuard g(lock_);
-            out.liveObjects += live_count_;
-            out.totalSegments += static_cast<std::uint32_t>(sortedSegments_.size());
-            out.emptySegments += empty_count_;
-            out.reclaimedSegments += reclaimed_segments_;
-            out.reclaimedBytes += reclaimed_bytes_;
-            for (const Segment* seg : sortedSegments_) out.reservedBytes += seg->storageBytes;
+            out.liveObjects = live_count_;
+            out.totalSegments = local_seg_count_;
+            out.emptySegments = empty_count_;
+            out.reclaimedSegments = reclaimed_segments_;
+            out.reclaimedBytes = reclaimed_bytes_;
+            out.reservedBytes = static_cast<std::uint64_t>(local_seg_count_) * kSegSpan;
         }
-        if (shardCtrl_) {
-            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
-            for (std::size_t s = 0; s < upper; ++s) {
-                auto* shard = shardCtrl_->shards[s].load(std::memory_order_acquire);
-                if (!shard) continue;
-                LockGuard sg(shard->lock);
-                out.liveObjects += shard->liveCount;
-                out.totalSegments += static_cast<std::uint32_t>(shard->sortedSegments.size());
-                out.emptySegments += shard->emptyCount;
-                out.reclaimedSegments += shard->reclaimedSegments;
-                out.reclaimedBytes += shard->reclaimedBytes;
-                for (const Segment* seg : shard->sortedSegments) out.reservedBytes += seg->storageBytes;
+        if (ctrl_) {
+            for (std::size_t i = 0; i < kMaxDomains; ++i) {
+                auto* d = ctrl_->domains[i].load(std::memory_order_acquire);
+                if (!d) continue;
+                LockGuard dg(d->lock);
+                out.reclaimedSegments += d->reclaimedSegments.load(std::memory_order_relaxed);
+                out.reclaimedBytes += d->reclaimedBytes.load(std::memory_order_relaxed);
+                out.emptySegments += d->emptyCount;
+                for (Segment* s = d->allHead; s; s = s->allNext) {
+                    const std::uint32_t u = s->used.load(std::memory_order_relaxed);
+                    const std::uint32_t r = s->remoteCount.load(std::memory_order_relaxed);
+                    out.liveObjects += (u > r) ? (u - r) : 0;
+                    ++out.totalSegments;
+                    out.reservedBytes += kSegSpan;
+                }
             }
-            forEachLocalShard([&](Shard* shard) {
-                LockGuard sg(shard->lock);
-                out.liveObjects += shard->liveCount;
-                out.totalSegments += static_cast<std::uint32_t>(shard->sortedSegments.size());
-                out.emptySegments += shard->emptyCount;
-                out.reclaimedSegments += shard->reclaimedSegments;
-                out.reclaimedBytes += shard->reclaimedBytes;
-                for (const Segment* seg : shard->sortedSegments) out.reservedBytes += seg->storageBytes;
-            });
         }
         return out;
     }
@@ -779,9 +1118,9 @@ public:
 
     PoolReclaimResult reclaim(std::uint64_t nowMs, const PoolReclaimPolicy& policy) noexcept {
         PoolReclaimResult result;
-        Segment* toDeleteHead = nullptr;
-        collectEmptyLocked(nowMs, policy, toDeleteHead, result);
-        destroySegmentList(toDeleteHead);
+        VictimList victims;
+        collectEmptyLocal(nowMs, policy, victims, result);
+        unmapVictims(victims);
         return result;
     }
 
@@ -796,31 +1135,60 @@ public:
 
     PoolReclaimResult atomic_reclaim(std::uint64_t nowMs, const PoolReclaimPolicy& policy) noexcept {
         PoolReclaimResult result;
-        Segment* toDeleteHead = nullptr;
+        VictimList victims;
         {
             LockGuard g(lock_);
-            collectEmptyLocked(nowMs, policy, toDeleteHead, result);
+            collectEmptyLocal(nowMs, policy, victims, result);
         }
-        if (shardCtrl_) {
-            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
-            if (upper > 0) {
-                const std::size_t startShard =
-                    shardCtrl_->reclaimCursor.fetch_add(1, std::memory_order_relaxed) % upper;
-                for (std::size_t offset = 0; offset < upper; ++offset) {
+        if (ctrl_) {
+            const auto purgeDelay = std::min<std::uint64_t>(1000, policy.idleCooldownMs);
+            for (std::size_t i = 0; i < kMaxDomains; ++i) {
+                auto* d = ctrl_->domains[i].load(std::memory_order_acquire);
+                if (!d) continue;
+                LockGuard dg(d->lock);
+                // First harvest remote frees on domain-owned abandoned segments so
+                // completely freed segments transition to empty and can be reclaimed.
+                Segment* ab = d->abandonedHead;
+                while (ab) {
+                    Segment* next = ab->listNext;
+                    harvestAllRemote(ab);
+                    if (ab->used.load(std::memory_order_relaxed) == 0) {
+                        unlinkList(d->abandonedHead, ab);
+                        linkEmpty(d->emptyHead, d->emptyTail, d->emptyCount, ab, nowMs);
+                    }
+                    ab = next;
+                }
+                // Level 2: unmap empty segments beyond keepIdleSegments past idleCooldownMs.
+                Segment* seg = d->emptyHead;
+                while (seg) {
+                    Segment* next = seg->emptyNext;
                     if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) break;
-                    auto* shard = shardCtrl_->shards[(startShard + offset) % upper].load(std::memory_order_acquire);
-                    if (!shard || shard->segmentCount.load(std::memory_order_acquire) == 0) continue;
-                    LockGuard sg(shard->lock);
-                    collectEmptyShardLocked(*shard, nowMs, policy, toDeleteHead, result);
+                    const bool pastUnmap = (policy.idleCooldownMs == 0) ||
+                        (nowMs >= seg->becameEmptyMs && nowMs - seg->becameEmptyMs >= policy.idleCooldownMs);
+                    if (d->emptyCount > policy.keepIdleSegments && pastUnmap &&
+                        seg->used.load(std::memory_order_relaxed) == 0) {
+                        unlinkEmpty(d->emptyHead, d->emptyTail, d->emptyCount, seg);
+                        unlinkAll(d->allHead, seg);
+                        d->reclaimedSegments.fetch_add(1, std::memory_order_relaxed);
+                        d->reclaimedBytes.fetch_add(kSegSpan, std::memory_order_relaxed);
+                        ++result.segments;
+                        result.bytes += kSegSpan;
+                        victims.push(seg->mapping);
+                        seg = next;
+                        continue;
+                    }
+                    // Level 1: purge physical pages of cooling empty segments.
+                    if (!seg->purged.load(std::memory_order_relaxed) &&
+                        seg->used.load(std::memory_order_relaxed) == 0 &&
+                        nowMs >= seg->becameEmptyMs &&
+                        nowMs - seg->becameEmptyMs >= purgeDelay) {
+                        (void)purgeSegmentData(*seg);
+                    }
+                    seg = next;
                 }
             }
-            forEachLocalShard([&](Shard* shard) {
-                if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) return;
-                LockGuard sg(shard->lock);
-                collectEmptyShardLocked(*shard, nowMs, policy, toDeleteHead, result);
-            });
         }
-        destroySegmentList(toDeleteHead);
+        unmapVictims(victims);
         return result;
     }
 
@@ -845,1008 +1213,907 @@ public:
         clear();
     }
 
-    // 清空池子 / Clear all memory (only when no live objects remain)
+    // Reclaim all empty segments. For global multi-threaded pools, live segments
+    // still owned by other threads are left intact.
     void clear() noexcept {
-        if (shardCtrl_ && shardCtrl_->useTlsCache) LocalCache::flushCurrent(this);
-        for (Segment* seg : sortedSegments_) {
-            destroySegment(seg);
+        if (isGlobal_) {
+            abandonGlobalTls();
         }
-        sortedSegments_.clear();
-        availHead_ = nullptr;
+        VictimList victims;
+        for (Segment* seg = localSegHead_; seg;) {
+            Segment* next = seg->allNext;
+            victims.push(seg->mapping);
+            seg = next;
+        }
+        activeSeg_ = &emptySentinel();
+        localSegHead_ = nullptr;
+        localPartialHead_ = nullptr;
         emptyHead_ = nullptr;
         emptyTail_ = nullptr;
         live_count_ = 0;
+        local_seg_count_ = 0;
         empty_count_ = 0;
-        next_pages_hint_ = pages_per_segment_base_;
-        if (shardCtrl_) {
-            const std::size_t upper = shardCtrl_->activeShards.load(std::memory_order_acquire);
-            for (std::size_t s = 0; s < upper; ++s) {
-                auto* shard = shardCtrl_->shards[s].load(std::memory_order_acquire);
-                if (!shard) continue;
-                LockGuard sg(shard->lock);
-                for (Segment* seg : shard->sortedSegments) destroySegment(seg);
-                shard->sortedSegments.clear();
-                shard->segmentCount.store(0, std::memory_order_release);
-                shard->availHead = nullptr;
-                shard->emptyHead = nullptr;
-                shard->emptyTail = nullptr;
-                shard->liveCount = 0;
-                shard->emptyCount = 0;
-                shard->nextPagesHint = pages_per_segment_base_;
+
+        if (ctrl_) {
+            const std::uint64_t nowMs = poolNowMs();
+            for (std::size_t i = 0; i < kMaxDomains; ++i) {
+                auto* d = ctrl_->domains[i].load(std::memory_order_acquire);
+                if (!d) continue;
+                LockGuard dg(d->lock);
+                Segment* ab = d->abandonedHead;
+                while (ab) {
+                    Segment* next = ab->listNext;
+                    harvestAllRemote(ab);
+                    if (ab->used.load(std::memory_order_relaxed) == 0) {
+                        unlinkList(d->abandonedHead, ab);
+                        linkEmpty(d->emptyHead, d->emptyTail, d->emptyCount, ab, nowMs);
+                    }
+                    ab = next;
+                }
+                Segment* seg = d->emptyHead;
+                while (seg) {
+                    Segment* next = seg->emptyNext;
+                    unlinkEmpty(d->emptyHead, d->emptyTail, d->emptyCount, seg);
+                    unlinkAll(d->allHead, seg);
+                    d->reclaimedSegments.fetch_add(1, std::memory_order_relaxed);
+                    d->reclaimedBytes.fetch_add(kSegSpan, std::memory_order_relaxed);
+                    victims.push(seg->mapping);
+                    seg = next;
+                }
             }
-            forEachLocalShard([&](Shard* shard) {
-                LockGuard sg(shard->lock);
-                // Other threads may still hold reserved slots in their local
-                // caches. Reclaim only empty segments; their reservations
-                // drain on thread exit or an explicit per-thread flush.
-                PoolReclaimPolicy allIdle;
-                allIdle.keepIdleSegments = 0;
-                allIdle.idleCooldownMs = 0;
-                allIdle.maxReclaimPerCall = 0;
-                Segment* victims = nullptr;
-                PoolReclaimResult result;
-                collectEmptyShardLocked(*shard, poolNowMs(), allIdle, victims, result);
-                destroySegmentList(victims);
-            });
-            shardCtrl_->clearEpoch.fetch_add(1, std::memory_order_release);
         }
+        unmapVictims(victims);
     }
 
     std::uint32_t live() const noexcept { return live_count_; }
-    std::uint32_t segments() const noexcept { return static_cast<std::uint32_t>(sortedSegments_.size()); }
+    std::uint32_t segments() const noexcept { return local_seg_count_; }
     std::size_t capacity_total() const noexcept {
-        std::size_t c = 0;
-        for (const Segment* s : sortedSegments_) c += s->capacity;
-        return c;
+        return static_cast<std::size_t>(local_seg_count_) * kSegCapacity;
     }
 
 private:
-    static constexpr std::size_t kSlotSize =
-        ((sizeof(T) > sizeof(void*) ? sizeof(T) : sizeof(void*)) + alignof(T) - 1) &
-        ~(alignof(T) - 1);
-    static constexpr std::size_t kOwnerPrefix =
-        (sizeof(void*) + alignof(T) - 1) & ~(alignof(T) - 1);
-    std::size_t slotPrefix() const noexcept {
-        return shardCtrl_ && shardCtrl_->useTlsCache ? kOwnerPrefix : 0;
-    }
-    std::size_t slotStride() const noexcept { return kSlotSize + slotPrefix(); }
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-    // Prefix: low bits 10 encode a stable legacy shard index, 00 an Owner,
-    // zero an unassigned slot. Check odd topology tags before kLegacyTag.
-    static constexpr std::uintptr_t kLegacyTag = 2;
-    static_assert(alignof(typename LocalCache::Owner) >= 4);
-#else
-    // Prefix: zero for legacy, aligned Owner pointer for cached slots,
-    // odd encoded shard index for uncached topology slots.
-    static_assert(alignof(typename LocalCache::Owner) >= 2);
-#endif
-    static_assert(sizeof(std::uintptr_t) == sizeof(void*));
-    static std::uintptr_t slotOwner(void* slot) noexcept {
-        std::uintptr_t owner = 0;
-        std::memcpy(&owner, static_cast<unsigned char*>(slot) - kOwnerPrefix, sizeof(owner));
-        return owner;
-    }
-    static void setSlotOwner(void* slot, std::uintptr_t owner) noexcept {
-        std::memcpy(static_cast<unsigned char*>(slot) - kOwnerPrefix, &owner, sizeof(owner));
-    }
-    void* initializeSlot(Segment& seg) noexcept {
-        auto* base = seg.data + static_cast<std::size_t>(seg.next_uninit++) * slotStride();
-        void* slot = base + slotPrefix();
-        if (slotPrefix()) setSlotOwner(slot, 0);
-        return slot;
-    }
-    static void returnCached(void* pool, void* slot) noexcept {
-        auto* self = static_cast<SegmentedObjectPool*>(pool);
-        auto* owner = reinterpret_cast<typename LocalCache::Owner*>(slotOwner(slot));
-        self->returnLocalSlot(slot, owner->shard, true);
-    }
-    void returnLocalSlot(void* slot, std::size_t index, [[maybe_unused]] bool cached) noexcept {
-        auto* local = shardCtrl_->localShards.load(std::memory_order_acquire);
-        auto* shard = local->slots[index].load(std::memory_order_acquire);
-#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-        // Cached releases were counted at recycle time.
-        if (!cached) {
-            shard->counters.releases.fetch_add(1, std::memory_order_relaxed);
-            const auto& context = bh_pool::poolThreadContext();
-            if (!context.bound || context.localShardId != shard->ownerShard)
-                shard->counters.remoteFrees.fetch_add(1, std::memory_order_relaxed);
-        }
-#endif
-        Segment* victim = nullptr;
-        {
-            LockGuard guard(shard->lock);
-            auto* seg = findSegmentIn(shard->sortedSegments, slot);
-            setSlotOwner(slot, 0);
-            if (seg) victim = returnSlotToShard(*shard, seg, slot);
-        }
-        if (victim) destroySegment(victim);
-    }
-    static constexpr std::uint32_t kTlsMax = 32;
-    static constexpr std::uint32_t kTlsBatch = 8;
+    static constexpr std::size_t kMaxDomains = kMaxShards;
 
     struct ThreadLocalTag {};
 
-    explicit SegmentedObjectPool(ThreadLocalTag, const Config& config)
-        : shardCtrl_(nullptr),
-          pages_per_segment_base_(compute_min_pages(config.minPagesPerSegment)),
-          growth_factor_(static_cast<float>(config.growth > 1.0 ? config.growth : 1.0)),
-          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)),
-          numa_policy_(static_cast<std::uint8_t>(
-              supportsNuma() ? config.numaPolicy : NumaPolicy::Off)) {
-        if (config.useHugePages) {
-            auto* arenaSet = segmented_pool_detail::sharedHugePageArenaSet(config.hugePageSize);
-            if (arenaSet) {
-                huge_arena_set_.store(arenaSet, std::memory_order_release);
-            }
+    struct VictimNode {
+        bh_pool::detail::OSPageAllocator::Mapping mapping;
+        VictimNode* next;
+    };
+
+    // Unmap victim mappings after releasing pool/domain locks.
+    // To avoid any heap allocation, we temporarily reuse the start of the
+    // mapping payload (which is guaranteed empty and >= sizeof(VictimList)).
+    struct VictimList {
+        bh_pool::detail::OSPageAllocator::Mapping* head = nullptr;
+        void push(const bh_pool::detail::OSPageAllocator::Mapping& m) noexcept {
+            // Link using the mapping's own memory? Wait: for a kSegSpan segment,
+            // Segment header sits at m.aligned. We can just store the next pointer
+            // in Segment::emptyNext!
+            auto* seg = static_cast<Segment*>(m.aligned);
+            seg->emptyNext = reinterpret_cast<Segment*>(head);
+            head = reinterpret_cast<bh_pool::detail::OSPageAllocator::Mapping*>(seg);
+        }
+    };
+
+    static void unmapVictims(VictimList& victims) noexcept {
+        auto* seg = reinterpret_cast<Segment*>(victims.head);
+        victims.head = nullptr;
+        while (seg) {
+            Segment* next = seg->emptyNext;
+            auto mapping = seg->mapping;
+            bh_pool::detail::OSPageAllocator::unmap(mapping);
+            seg = next;
         }
     }
 
-    // Hot fields packed into the first 64B cache line.
-    struct alignas(64) Shard {
+    // Per-L3/NUMA domain abandoned + empty segment pools.
+    // Never touched on the hot alloc/free path — only on segment exhaustion,
+    // thread exit, or explicit reclaim/clear.
+    struct alignas(64) Domain {
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
         bh_pool::PoolShardCounters counters;
 #endif
-        explicit Shard(std::uint32_t node = 0) noexcept : numaNode(node) {}
-
         SpinLock lock;
-        std::atomic<std::uint32_t> segmentCount{0};
-        Segment* availHead = nullptr;
-        std::vector<Segment*> sortedSegments;
-        Segment* emptyHead = nullptr;
+        Segment* allHead = nullptr;
+        Segment* abandonedHead = nullptr;  // owner == 0, has live objects
+        Segment* emptyHead = nullptr;      // owner == 0, used == 0
         Segment* emptyTail = nullptr;
-        std::uint32_t liveCount = 0;
         std::uint32_t emptyCount = 0;
-        std::uint64_t reclaimedBytes = 0;
-        std::uint32_t nextPagesHint = 0;
-        std::uint32_t reclaimedSegments = 0;
         std::uint32_t numaNode = 0;
-        std::size_t ownerCluster = std::numeric_limits<std::size_t>::max();
-        std::size_t ownerShard = 0;
+        std::atomic<std::uint32_t> reclaimedSegments{0};
+        std::atomic<std::uint64_t> reclaimedBytes{0};
+
+        explicit Domain(std::uint32_t node = 0) noexcept : numaNode(node) {}
     };
 
-    // Separate from the legacy shard limit: one slot per allowed CPU, with
-    // stable addresses for the lifetime of the shared pool.
-    struct LocalShards {
-        explicit LocalShards(std::size_t n)
-            : count(n), slots(std::make_unique<std::atomic<Shard*>[]>(n)) {
-            for (std::size_t i = 0; i < n; ++i) slots[i].store(nullptr, std::memory_order_relaxed);
-        }
-        ~LocalShards() {
-            for (std::size_t i = 0; i < count; ++i) delete slots[i].load(std::memory_order_relaxed);
-        }
-        const std::size_t count;
-        std::unique_ptr<std::atomic<Shard*>[]> slots;
-    };
-
-    struct ShardControl {
-        explicit ShardControl(std::size_t localLimit) noexcept
-            : localMaxShards(static_cast<std::uint8_t>(localLimit)) {
-            for (auto& s : shards) s.store(nullptr, std::memory_order_relaxed);
-        }
-
-        ~ShardControl() {
-            const std::size_t n = activeShards.load(std::memory_order_acquire);
-            for (std::size_t i = 0; i < n; ++i) {
-                delete shards[i].load(std::memory_order_relaxed);
-            }
-            delete localShards.load(std::memory_order_relaxed);
-        }
-
-        std::array<std::atomic<Shard*>, kMaxShards> shards{};
-        std::atomic<LocalShards*> localShards{nullptr};
-        std::atomic<std::uint32_t> clearEpoch{0};
+    struct Control {
+        std::array<std::atomic<Domain*>, kMaxDomains> domains{};
         std::atomic<std::uint32_t> autoReclaimMaxIdle{32};
-        std::atomic<std::uint8_t> activeShards{0};
-        std::atomic<std::uint8_t> localMaxShards{0};  // 0 -> follow global default
-        std::atomic<std::uint8_t> reclaimCursor{0};
+        std::atomic<std::uint8_t> activeDomains{0};
+        std::atomic<std::uint8_t> localMaxShards{0};
         std::atomic<bool> autoReclaimEnabled{true};
-        bool useTlsCache = false;
         SpinLock growLock;
+
+        explicit Control(std::size_t localLimit) noexcept
+            : localMaxShards(static_cast<std::uint8_t>(localLimit)) {
+            for (auto& d : domains) d.store(nullptr, std::memory_order_relaxed);
+        }
+
+        ~Control() {
+            for (std::size_t i = 0; i < kMaxDomains; ++i) {
+                if (auto* d = domains[i].load(std::memory_order_relaxed)) {
+                    for (Segment* seg = d->allHead; seg;) {
+                        Segment* next = seg->allNext;
+                        auto mapping = seg->mapping;
+                        bh_pool::detail::OSPageAllocator::unmap(mapping);
+                        seg = next;
+                    }
+                    bh_pool::detail::OSPageAllocator::destroy(d);
+                }
+            }
+        }
     };
 
-    struct LockedShard {
-        Shard* shard = nullptr;
-        std::size_t index = 0;
-        LockedShard() = default;
-        LockedShard(Shard* s, std::size_t idx) noexcept : shard(s), index(idx) {}
-        ~LockedShard() {
-            if (shard) shard->lock.unlock();
+    struct ThreadGlobalState {
+        Segment* active = &emptySentinel();
+        Segment* partialHead = nullptr;
+        Segment* fullHead = nullptr;
+        bool registered = false;
+        std::uint32_t domainSlot = 0;
+        std::uint32_t domainIndex = 0;
+        std::uint32_t ownerShard = 0;
+        std::uint32_t numaNode = 0;
+
+        ~ThreadGlobalState() {
+            if (active != &emptySentinel() || partialHead || fullHead) {
+                SegmentedObjectPool::abandonGlobalTls();
+            }
         }
-        LockedShard(const LockedShard&) = delete;
-        LockedShard& operator=(const LockedShard&) = delete;
-        LockedShard(LockedShard&& o) noexcept : shard(o.shard), index(o.index) { o.shard = nullptr; }
     };
+
+    struct HotTls {
+        Segment* active = nullptr;
+        std::uint64_t ownerId = 0;
+    };
+    // Single trivial zero-init POD TLS struct: cuts _tlv_get_addr calls in half on macOS/iOS
+    // and keeps active + ownerId in one cache line with zero dynamic init guard.
+#if defined(__ELF__) && !defined(BH_BMALLOC_DYNAMIC_TLS) && !defined(BH_POOL_DYNAMIC_TLS)
+    __attribute__((tls_model("initial-exec")))
+#endif
+    inline static thread_local HotTls hotTls_{};
+
+    static ThreadGlobalState& tlsGlobalState() noexcept {
+        thread_local ThreadGlobalState state;
+        return state;
+    }
+
+    static bh_pool::PoolThreadExitHook& tlsExitHook() noexcept {
+        thread_local bh_pool::PoolThreadExitHook hook(&abandonGlobalTls);
+        return hook;
+    }
+
+    explicit SegmentedObjectPool(ThreadLocalTag, const Config& config)
+        : ctrl_(nullptr),
+          huge_page_size_(static_cast<std::uint8_t>(config.hugePageSize)),
+          use_huge_pages_(config.useHugePages && supportsHugePages()),
+          numa_policy_(static_cast<std::uint8_t>(
+              supportsNuma() ? config.numaPolicy : NumaPolicy::Off)) {}
 
     static constexpr std::size_t effectiveInitialShardCount(std::size_t explicitCount) noexcept {
         return explicitCount > 0 ? explicitCount : traitShardCount();
     }
 
     void applyShardCountConfig(std::size_t shardCount) noexcept {
-        if (!shardCtrl_) return;
+        if (!ctrl_) return;
         const std::size_t limit = shardCount > 0
             ? segmented_pool_detail::normalizeShardCount(shardCount)
             : 0;
-        shardCtrl_->localMaxShards.store(
+        ctrl_->localMaxShards.store(
             static_cast<std::uint8_t>(limit), std::memory_order_release);
     }
 
+    void applyHugePageConfig(bool enabled, HugePageSize size) noexcept {
+        LockGuard g(lock_);
+        huge_page_size_.store(static_cast<std::uint8_t>(size), std::memory_order_relaxed);
+        use_huge_pages_.store(enabled && supportsHugePages(), std::memory_order_release);
+    }
+
     std::size_t maxShardLimit() const noexcept {
-        const std::size_t local = shardCtrl_->localMaxShards.load(std::memory_order_relaxed);
+        const std::size_t local = ctrl_->localMaxShards.load(std::memory_order_relaxed);
         return local > 0 ? local : segmentedObjectPoolGlobalShardCount();
     }
 
-    template<class Fn>
-    void forEachLocalShard(Fn&& fn) const noexcept {
-        auto* local = shardCtrl_->localShards.load(std::memory_order_acquire);
-        if (!local) return;
-        for (std::size_t i = 0; i < local->count; ++i)
-            if (auto* shard = local->slots[i].load(std::memory_order_acquire)) fn(shard);
+    unsigned activeHugeShift() const noexcept {
+        if (!use_huge_pages_.load(std::memory_order_acquire)) return 0u;
+        return static_cast<unsigned>(huge_page_size_.load(std::memory_order_relaxed));
     }
 
-    static T* recordLocalAllocation(Shard* shard, void* slot) noexcept {
+    Segment* mapFreshSegment(std::uint32_t numaNode, std::uint32_t domainIndex,
+                             std::uint32_t ownerShard, bool isLocalPool) {
+        const auto policy = numaPolicy();
+        const unsigned shift = activeHugeShift();
+        auto mapping = bh_pool::detail::OSPageAllocator::mapSegment(
+            kSegSpan, numaNode, policy, shift);
+        auto* seg = ::new (mapping.aligned) Segment();
+        seg->mapping = mapping;
+        seg->pool = this;
+        seg->domainIndex = domainIndex;
+        seg->numaNode = numaNode;
+        seg->ownerShard = ownerShard;
+        seg->isLocalPool = isLocalPool;
+        seg->initFresh(kSegCapacity);
+        return seg;
+    }
+
+    Domain* getOrCreateDomain(std::size_t slot, std::uint32_t numaNode) {
+        slot %= kMaxDomains;
+        if (auto* d = ctrl_->domains[slot].load(std::memory_order_acquire)) return d;
+        LockGuard gg(ctrl_->growLock);
+        if (auto* d = ctrl_->domains[slot].load(std::memory_order_relaxed)) return d;
+        auto* created = bh_pool::detail::OSPageAllocator::create<Domain>(numaNode);
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-        shard->counters.allocations.fetch_add(1, std::memory_order_relaxed);
-#else
-        (void)shard;
+        created->counters.attach(slot, 0, typeid(T).name());
 #endif
-        return static_cast<T*>(slot);
+        ctrl_->domains[slot].store(created, std::memory_order_release);
+        ctrl_->activeDomains.fetch_add(1, std::memory_order_release);
+        return created;
     }
 
-    // Borrow one existing slot from a sibling only when the preferred shard
-    // is busy. The slot records the actual shard, so its release is synchronous
-    // and never depends on the requesting thread's cache lifetime.
-    T* tryBorrow(const bh_pool::PoolThreadContext& context) noexcept {
-        if (!bh_pool::poolSiblingBorrowing()) return nullptr;
-        auto* local = shardCtrl_->localShards.load(std::memory_order_acquire);
-        if (!local) return nullptr;
-        for (std::size_t i = 0; i < context.siblingCount; ++i) {
-            const auto index = context.siblingShards[i];
-            if (index >= local->count) continue;
-            auto* shard = local->slots[index].load(std::memory_order_acquire);
-            if (!shard || shard->ownerCluster != context.clusterIndex || !shard->lock.try_lock()) continue;
-            void* slot = nullptr;
-            if (shard->availHead) {
-                slot = takeSlotFromShard(*shard);
-                setSlotOwner(slot, (shard->ownerShard << 1) | 1);
+    // ---- List helpers ----
+    static void linkAll(Segment*& head, Segment* seg) noexcept {
+        seg->allPrev = nullptr;
+        seg->allNext = head;
+        if (head) head->allPrev = seg;
+        head = seg;
+    }
+
+    static void unlinkAll(Segment*& head, Segment* seg) noexcept {
+        if (seg->allPrev) seg->allPrev->allNext = seg->allNext;
+        else head = seg->allNext;
+        if (seg->allNext) seg->allNext->allPrev = seg->allPrev;
+        seg->allPrev = nullptr;
+        seg->allNext = nullptr;
+    }
+
+    static void linkList(Segment*& head, Segment* seg) noexcept {
+        seg->listPrev = nullptr;
+        seg->listNext = head;
+        if (head) head->listPrev = seg;
+        head = seg;
+    }
+
+    static void unlinkList(Segment*& head, Segment* seg) noexcept {
+        if (seg->listPrev) seg->listPrev->listNext = seg->listNext;
+        else head = seg->listNext;
+        if (seg->listNext) seg->listNext->listPrev = seg->listPrev;
+        seg->listPrev = nullptr;
+        seg->listNext = nullptr;
+    }
+
+    static void linkEmpty(Segment*& head, Segment*& tail, std::uint32_t& count,
+                          Segment* seg, std::uint64_t nowMs) noexcept {
+        seg->state = Segment::kStateEmpty;
+        seg->becameEmptyMs = nowMs;
+        seg->emptyPrev = tail;
+        seg->emptyNext = nullptr;
+        if (tail) tail->emptyNext = seg;
+        else head = seg;
+        tail = seg;
+        ++count;
+    }
+
+    static void unlinkEmpty(Segment*& head, Segment*& tail, std::uint32_t& count,
+                            Segment* seg) noexcept {
+        if (seg->emptyPrev) seg->emptyPrev->emptyNext = seg->emptyNext;
+        else head = seg->emptyNext;
+        if (seg->emptyNext) seg->emptyNext->emptyPrev = seg->emptyPrev;
+        else tail = seg->emptyPrev;
+        seg->emptyPrev = nullptr;
+        seg->emptyNext = nullptr;
+        if (count > 0) --count;
+    }
+
+    // ---- Two-level physical page purge/reuse (never purges header page) ----
+    static bool purgeSegmentData(Segment& seg) noexcept {
+        if (seg.purged.load(std::memory_order_relaxed)) return false;
+        const std::size_t pageSize = segmented_pool_detail::osPageSize();
+        const auto base = reinterpret_cast<std::uintptr_t>(&seg);
+        const auto dataStart = base + kDataOffset;
+        const auto alignedStart = (dataStart + pageSize - 1) & ~(pageSize - 1);
+        const auto segEnd = base + kSegSpan;
+        if (alignedStart >= segEnd) return false;
+        const std::size_t purgeBytes = (segEnd - alignedStart) & ~(pageSize - 1);
+        if (!purgeBytes) return false;
+        if (bh_pool::detail::OSPageAllocator::purge(reinterpret_cast<void*>(alignedStart), purgeBytes)) {
+            seg.purged.store(1, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
+    static void restoreSegmentData(Segment& seg) noexcept {
+        unsigned char state = seg.purged.load(std::memory_order_acquire);
+        if (state == 0) return;
+        const std::size_t pageSize = segmented_pool_detail::osPageSize();
+        const auto base = reinterpret_cast<std::uintptr_t>(&seg);
+        const auto dataStart = base + kDataOffset;
+        const auto alignedStart = (dataStart + pageSize - 1) & ~(pageSize - 1);
+        const auto segEnd = base + kSegSpan;
+        const std::size_t purgeBytes =
+            (alignedStart < segEnd) ? ((segEnd - alignedStart) & ~(pageSize - 1)) : 0;
+        if (state == 1 && seg.purged.compare_exchange_strong(
+                state, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (purgeBytes) {
+                bh_pool::detail::OSPageAllocator::reuse(
+                    reinterpret_cast<void*>(alignedStart), purgeBytes);
             }
-            shard->lock.unlock();
-            if (slot) {
+            seg.initFresh(kSegCapacity);
+            seg.purged.store(0, std::memory_order_release);
+            return;
+        }
+        while (seg.purged.load(std::memory_order_acquire) != 0) {}
+    }
+
+    // ---- Lock-free remoteFree harvest ----
+    static constexpr std::uint32_t kRemoteHarvestBatch = 32;
+    static std::uint32_t harvestRemote(Segment* seg) noexcept {
+        void* batch = seg->remotePending;
+        if (!batch) batch = seg->remoteFree.exchange(nullptr, std::memory_order_acquire);
+        if (!batch) return 0;
+        void* tail = batch;
+        std::uint32_t count = 1;
+        void* next = nullptr;
+        for (;;) {
+            std::memcpy(&next, tail, sizeof(void*));
+            if (!next || count == kRemoteHarvestBatch) break;
+            tail = next;
+            ++count;
+        }
+        seg->remotePending = next;
+        std::memcpy(tail, &seg->localFree, sizeof(void*));
+        seg->localFree = batch;
+        seg->remoteCount.fetch_sub(count, std::memory_order_relaxed);
+        const std::uint32_t cur = seg->used.load(std::memory_order_relaxed);
+        seg->used.store(cur >= count ? cur - count : 0, std::memory_order_relaxed);
+        return count;
+    }
+
+    static void harvestAllRemote(Segment* seg) noexcept {
+        while (harvestRemote(seg) != 0) {}
+    }
+
+    static bool hasLocalOrBump(const Segment* seg) noexcept {
+        return seg->localFree != nullptr || seg->bump < seg->end;
+    }
+
+    static void* popFromSegment(Segment* seg) noexcept {
+        void* p = seg->localFree;
+        if (p) {
+            std::memcpy(&seg->localFree, p, sizeof(void*));
+        } else {
+            p = seg->bump;
+            seg->bump += kSlotSize;
+        }
+        seg->used.store(seg->used.load(std::memory_order_relaxed) + 1,
+                        std::memory_order_relaxed);
+        return p;
+    }
+
+    // Fill up to maxCount slots from a single segment with a single used update.
+    // When maximizeFragmentReuse is true (default), drains localFree first to reuse
+    // fragmented slots and avoid creating new segments; when false, prefers a
+    // contiguous slice from bump..end when available.
+    static std::size_t fillFromSegment(Segment* seg, T** out, std::size_t maxCount,
+                                       bool maximizeFragmentReuse = true) noexcept {
+        if (maxCount == 0) return 0;
+        const std::size_t bumpAvail = (seg->bump < seg->end)
+            ? static_cast<std::size_t>(seg->end - seg->bump) / kSlotSize
+            : 0;
+        std::size_t taken = 0;
+        if (!maximizeFragmentReuse && bumpAvail >= maxCount) {
+            unsigned char* cur = seg->bump;
+            for (std::size_t i = 0; i < maxCount; ++i) {
+                out[i] = reinterpret_cast<T*>(cur);
+                cur += kSlotSize;
+            }
+            seg->bump = cur;
+            taken = maxCount;
+        } else {
+            void* freeHead = seg->localFree;
+            while (taken < maxCount && freeHead) {
+                out[taken++] = static_cast<T*>(freeHead);
+                std::memcpy(&freeHead, freeHead, sizeof(void*));
+            }
+            seg->localFree = freeHead;
+            if (taken < maxCount && bumpAvail > 0) {
+                const std::size_t takeBump = std::min(maxCount - taken, bumpAvail);
+                unsigned char* cur = seg->bump;
+                for (std::size_t i = 0; i < takeBump; ++i) {
+                    out[taken + i] = reinterpret_cast<T*>(cur);
+                    cur += kSlotSize;
+                }
+                seg->bump = cur;
+                taken += takeBump;
+            }
+        }
+        if (taken > 0) {
+            seg->used.store(
+                seg->used.load(std::memory_order_relaxed) + static_cast<std::uint32_t>(taken),
+                std::memory_order_relaxed);
+        }
+        return taken;
+    }
+
+    // ---- Remote free (lock-free CAS push, zero lock, no capacity cap) ----
+    static void freeRemoteSlot(Segment* seg, void* slot) noexcept {
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-                shard->counters.borrowedAllocations.fetch_add(1, std::memory_order_relaxed);
-#endif
-                return recordLocalAllocation(shard, slot);
+        // Count before publishing. The owner may harvest the slot and reclaim
+        // the segment immediately after the successful CAS.
+        seg->remoteCount.fetch_add(1, std::memory_order_relaxed);
+        if (seg->pool && seg->pool->ctrl_) {
+            const std::size_t slotIdx = seg->domainIndex % kMaxDomains;
+            if (auto* d = seg->pool->ctrl_->domains[slotIdx].load(std::memory_order_acquire)) {
+                d->counters.releases.fetch_add(1, std::memory_order_relaxed);
+                d->counters.remoteFrees.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        return nullptr;
+#endif
+        void* head = seg->remoteFree.load(std::memory_order_relaxed);
+        do {
+            std::memcpy(slot, &head, sizeof(void*));
+        } while (!seg->remoteFree.compare_exchange_weak(
+            head, slot, std::memory_order_release, std::memory_order_relaxed));
     }
 
-    Shard* localShard(const bh_pool::PoolThreadContext& context) {
-        struct Cached { SegmentedObjectPool* pool = nullptr; std::size_t id = 0; Shard* shard = nullptr; };
-        thread_local Cached cached;
-        if (cached.pool == this && cached.id == context.localShardId) return cached.shard;
-        auto& ctrl = *shardCtrl_;
-        auto* local = ctrl.localShards.load(std::memory_order_acquire);
-        if (!local || context.localShardId >= local->count ||
-            !local->slots[context.localShardId].load(std::memory_order_acquire)) {
-            LockGuard guard(ctrl.growLock);
-            local = ctrl.localShards.load(std::memory_order_relaxed);
-            if (!local) {
-                local = new LocalShards(context.shardCount);
-                ctrl.localShards.store(local, std::memory_order_release);
-            }
-            if (context.localShardId >= local->count) throw std::invalid_argument("invalid pool shard");
-            if (!local->slots[context.localShardId].load(std::memory_order_relaxed)) {
-                auto* shard = new Shard(context.numaNode);
-                shard->ownerCluster = context.clusterIndex;
-                shard->ownerShard = context.localShardId;
+    // ---- Local free (0 atomics on freelist, handles active/partial/full/local) ----
+    static void freeLocalSlot(Segment* seg, void* slot) noexcept {
+        std::memcpy(slot, &seg->localFree, sizeof(void*));
+        seg->localFree = slot;
+        const std::uint32_t newUsed = seg->used.load(std::memory_order_relaxed) - 1;
+        seg->used.store(newUsed, std::memory_order_relaxed);
+
+        // Hot path: active segment stays hot even when emptied (avoids noinline slow path on depth=1 reuse).
+        if (__builtin_expect(seg == hotTls_.active, 1)) {
+            return;
+        }
+        if (seg->isLocalPool) {
+            if (seg->pool) seg->pool->onLocalPoolFree(seg, newUsed);
+            return;
+        }
+        freeLocalSlotSlow(seg, newUsed);
+    }
+
+    [[gnu::noinline]] static void freeLocalSlotSlow(Segment* seg, std::uint32_t newUsed) noexcept {
+        auto& tls = tlsGlobalState();
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-                shard->counters.attach(context.clusterIndex, 0, typeid(T).name());
+        if (seg->pool && seg->pool->ctrl_) {
+            const std::size_t slotIdx = seg->domainIndex % kMaxDomains;
+            if (auto* d = seg->pool->ctrl_->domains[slotIdx].load(std::memory_order_acquire)) {
+                d->counters.releases.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
 #endif
-                local->slots[context.localShardId].store(shard, std::memory_order_release);
-            }
+        if (seg->state == Segment::kStateActive) {
+            // Keep the active segment hot even when emptied.
+            return;
         }
-        auto* shard = local->slots[context.localShardId].load(std::memory_order_acquire);
-        cached = {this, context.localShardId, shard};
-        return shard;
-    }
-
-    struct TlsCache {
-        void* slots[kTlsMax]{};
-        std::uint32_t count = 0;
-        std::uint32_t epoch = 0;
-        SegmentedObjectPool* owner = nullptr;
-        ~TlsCache() {
-            if (owner && owner->shardCtrl_ && count > 0 &&
-                epoch == owner->shardCtrl_->clearEpoch.load(std::memory_order_acquire)) {
-                owner->flushTlsBatch(*this, count);
-            }
-        }
-    };
-
-    static std::size_t tlsShard() noexcept {
-        static std::atomic<std::size_t> next{0};
-        thread_local const std::size_t id = next.fetch_add(1, std::memory_order_relaxed);
-        return id;
-    }
-
-    static std::size_t& tlsPreferredShard() noexcept {
-        thread_local std::size_t preferred = 0;
-        return preferred;
-    }
-
-    static TlsCache& tlsCache() noexcept {
-        thread_local TlsCache cache;
-        return cache;
-    }
-
-    // Contention-driven lazy shard acquisition (NUMA-affinity aware on multi-NUMA hosts):
-    // 1. Try-lock this thread's sticky preferred shard (must match local NUMA node when NUMA is active).
-    // 2. On contention, probe other active shards (matching local NUMA node when NUMA is active)
-    //    with try_lock and migrate sticky affinity.
-    // 3. Only when all matching active shards are busy (or none exist yet) and active < limit,
-    //    lazily materialize a new Shard bound to the current core's NUMA node.
-    // 4. Once at limit and all matching shards are busy, block on a matching shard (or fallback).
-    LockedShard acquireShardForAlloc() {
-        auto& ctrl = *shardCtrl_;
-        const std::size_t limit = maxShardLimit();
-        const NumaPolicy policy = numaPolicy();
-        const bool numaActive = (policy != NumaPolicy::Off) && multi_platforms::has_multiple_numa_nodes();
-        const std::uint16_t myNode = numaActive
-            ? static_cast<std::uint16_t>(multi_platforms::current_numa_node())
-            : std::uint16_t{0};
-        std::size_t& preferred = tlsPreferredShard();
-        std::size_t active = ctrl.activeShards.load(std::memory_order_acquire);
-
-        if (active > 0) {
-            const std::size_t span = std::min(active, limit);
-            const std::size_t start = preferred < span ? preferred : (tlsShard() % span);
-            if (auto* s = ctrl.shards[start].load(std::memory_order_acquire);
-                s && (!numaActive || s->numaNode == myNode) && s->lock.try_lock()) {
-                preferred = start;
-                return LockedShard(s, start);
-            }
-            for (std::size_t offset = 1; offset < span; ++offset) {
-                const std::size_t idx = (start + offset) % span;
-                if (auto* s = ctrl.shards[idx].load(std::memory_order_acquire);
-                    s && (!numaActive || s->numaNode == myNode) && s->lock.try_lock()) {
-                    preferred = idx;
-                    return LockedShard(s, idx);
-                }
-            }
-        }
-
-        if (active < limit) {
-            LockGuard gg(ctrl.growLock);
-            active = ctrl.activeShards.load(std::memory_order_acquire);
-            if (active < limit) {
-                Shard* created = new Shard(myNode);
-                created->lock.lock();
-                ctrl.shards[active].store(created, std::memory_order_release);
-                ctrl.activeShards.store(
-                    static_cast<std::uint8_t>(active + 1), std::memory_order_release);
-                preferred = active;
-                return LockedShard(created, active);
-            }
-        }
-
-        const std::size_t span = std::min(
-            static_cast<std::size_t>(ctrl.activeShards.load(std::memory_order_acquire)), limit);
-        std::size_t fallback = preferred < span ? preferred : (tlsShard() % span);
-        if (numaActive) {
-            auto* cur = ctrl.shards[fallback].load(std::memory_order_acquire);
-            if (!cur || cur->numaNode != myNode) {
-                for (std::size_t offset = 0; offset < span; ++offset) {
-                    const std::size_t idx = (fallback + offset) % span;
-                    if (auto* s = ctrl.shards[idx].load(std::memory_order_acquire);
-                        s && s->numaNode == myNode) {
-                        fallback = idx;
-                        break;
-                    }
-                }
-            }
-        }
-        Shard* s = ctrl.shards[fallback].load(std::memory_order_acquire);
-        s->lock.lock();
-        preferred = fallback;
-        return LockedShard(s, fallback);
-    }
-
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-    void refillTlsCache(TlsCache& cache) {
-        auto locked = acquireShardForAlloc();
-        while (cache.count < kTlsBatch) {
-            auto* slot = takeSlotFromShard(*locked.shard);
-            setSlotOwner(slot, (locked.index << 2) | kLegacyTag);
-            cache.slots[cache.count++] = slot;
-        }
-    }
-
-    // Legacy shards remain allocated for the singleton lifetime. The original
-    // index survives TLS transfer and changes to the active allocation limit.
-    void flushTlsBatch(TlsCache& cache, std::uint32_t n) noexcept {
-        const auto end = cache.count - std::min(n, cache.count);
-        Segment* victims = nullptr;
-        while (cache.count > end) {
-            const auto tag = slotOwner(cache.slots[cache.count - 1]);
-            assert((tag & 3) == kLegacyTag && (tag >> 2) < kMaxShards);
-            auto* shard = shardCtrl_->shards[tag >> 2].load(std::memory_order_acquire);
-            // Avoid starting the spin timer for an uncontended batch.
-            if (!shard->lock.try_lock()) shard->lock.lock();
-            LockGuard guard(shard->lock, SmartLock::adopt);
-            do {
-                void* slot = cache.slots[--cache.count];
-                auto* seg = findSegmentIn(shard->sortedSegments, slot);
-                assert(seg);
-                if (auto* victim = returnSlotToShard(*shard, seg, slot)) {
-                    victim->reclaimNext = victims;
-                    victims = victim;
-                }
-            } while (cache.count > end && slotOwner(cache.slots[cache.count - 1]) == tag);
-        }
-        destroySegmentList(victims);
-    }
-
-#else
-    void refillTlsCache(TlsCache& cache) {
-        auto locked = acquireShardForAlloc();
-        while (cache.count < kTlsBatch) {
-            cache.slots[cache.count++] = takeSlotFromShard(*locked.shard);
-        }
-    }
-
-    static std::size_t& tlsLastReturnShard() noexcept {
-        thread_local std::size_t last = 0;
-        return last;
-    }
-
-    void flushTlsBatch(TlsCache& cache, std::uint32_t n) noexcept {
-        auto& ctrl = *shardCtrl_;
-        const std::uint32_t count = std::min(n, cache.count);
-        Segment* victimsHead = nullptr;
-        std::size_t& hintShard = tlsLastReturnShard();
-        const std::size_t active = ctrl.activeShards.load(std::memory_order_acquire);
-        const std::size_t prefRaw = tlsPreferredShard();
-        const std::size_t preferred = active > 0 ? (prefRaw < active ? prefRaw : 0) : 0;
-        std::uint32_t i = 0;
-        while (i < count) {
-            const std::size_t first = (active > 0 && hintShard < active) ? hintShard : preferred;
-            if (active > 0) {
-                if (auto* shard = ctrl.shards[first].load(std::memory_order_acquire);
-                    shard && shard->segmentCount.load(std::memory_order_acquire) > 0) {
-                    LockGuard sg(shard->lock);
-                    while (i < count) {
-                        void* slot = cache.slots[cache.count - 1];
-                        auto* seg = findSegmentIn(shard->sortedSegments, slot);
-                        if (!seg) break;
-                        --cache.count;
-                        ++i;
-                        if (auto* victim = returnSlotToShard(*shard, seg, slot)) {
-                            victim->reclaimNext = victimsHead;
-                            victimsHead = victim;
+        if (newUsed == 0) {
+            // Completely empty non-active segment: return to domain empty pool
+            // (and unmap if above maxIdleSegments).
+            if (seg->state == Segment::kStatePartial) unlinkList(tls.partialHead, seg);
+            else if (seg->state == Segment::kStateFull) unlinkList(tls.fullHead, seg);
+            seg->owner.store(kAbandonedOwner, std::memory_order_release);
+            bool unmapNow = false;
+            bh_pool::detail::OSPageAllocator::Mapping mapping{};
+            if (seg->pool && seg->pool->ctrl_) {
+                auto* ctrl = seg->pool->ctrl_;
+                const std::size_t slotIdx = seg->domainIndex % kMaxDomains;
+                if (auto* d = ctrl->domains[slotIdx].load(std::memory_order_acquire)) {
+                    LockGuard dg(d->lock);
+                    linkEmpty(d->emptyHead, d->emptyTail, d->emptyCount, seg, poolNowMs());
+                    const bool autoReclaim = ctrl->autoReclaimEnabled.load(std::memory_order_acquire);
+                    const std::uint32_t maxIdle = ctrl->autoReclaimMaxIdle.load(std::memory_order_relaxed);
+                    if (autoReclaim && d->emptyCount > maxIdle) {
+                        Segment* victim = d->emptyHead;
+                        if (victim && victim->used.load(std::memory_order_relaxed) == 0) {
+                            unlinkEmpty(d->emptyHead, d->emptyTail, d->emptyCount, victim);
+                            unlinkAll(d->allHead, victim);
+                            d->reclaimedSegments.fetch_add(1, std::memory_order_relaxed);
+                            d->reclaimedBytes.fetch_add(kSegSpan, std::memory_order_relaxed);
+                            mapping = victim->mapping;
+                            unmapNow = true;
                         }
                     }
                 }
             }
-            if (i >= count) break;
-            void* slot = cache.slots[--cache.count];
-            ++i;
-            Segment* victim = nullptr;
-            bool returned = false;
-            if (active > 0 && preferred != first) {
-                if (auto* shard = ctrl.shards[preferred].load(std::memory_order_acquire);
-                    shard && shard->segmentCount.load(std::memory_order_acquire) > 0) {
-                    LockGuard sg(shard->lock);
-                    if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
-                        victim = returnSlotToShard(*shard, seg, slot);
-                        hintShard = preferred;
-                        returned = true;
-                    }
-                }
+            if (unmapNow) {
+                bh_pool::detail::OSPageAllocator::unmap(mapping);
             }
-            if (!returned) {
-                const std::size_t upper = ctrl.activeShards.load(std::memory_order_acquire);
-                for (std::size_t s = 0; s < upper; ++s) {
-                    if (s == first || s == preferred) continue;
-                    auto* shard = ctrl.shards[s].load(std::memory_order_acquire);
-                    if (!shard || shard->segmentCount.load(std::memory_order_acquire) == 0) continue;
-                    LockGuard sg(shard->lock);
-                    if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
-                        victim = returnSlotToShard(*shard, seg, slot);
-                        hintShard = s;
-                        returned = true;
-                        break;
-                    }
-                }
-            }
-            if (!returned) {
-                LockGuard g(lock_);
-                victim = returnSlot(slot);
-            }
-            if (victim) {
-                victim->reclaimNext = victimsHead;
-                victimsHead = victim;
-            }
-        }
-        destroySegmentList(victimsHead);
-    }
-
-#endif
-    static Segment* findSegmentIn(const std::vector<Segment*>& sorted, void* slot) noexcept {
-        const auto* addr = static_cast<const unsigned char*>(slot);
-        auto it = std::upper_bound(
-            sorted.begin(), sorted.end(), addr,
-            [](const unsigned char* a, const Segment* s) { return a < s->data; });
-        if (it == sorted.begin()) return nullptr;
-        --it;
-        Segment* seg = *it;
-        if (addr >= seg->data && addr < seg->data + seg->storageBytes) return seg;
-        return nullptr;
-    }
-
-    static void linkAvailIn(Segment*& head, Segment& seg) noexcept {
-        if (seg.inAvailList) return;
-        seg.availPrev = nullptr;
-        seg.availNext = head;
-        if (head) head->availPrev = &seg;
-        head = &seg;
-        seg.inAvailList = true;
-    }
-
-    static void unlinkAvailIn(Segment*& head, Segment& seg) noexcept {
-        if (!seg.inAvailList) return;
-        if (seg.availPrev) seg.availPrev->availNext = seg.availNext;
-        else head = seg.availNext;
-        if (seg.availNext) seg.availNext->availPrev = seg.availPrev;
-        seg.availPrev = nullptr;
-        seg.availNext = nullptr;
-        seg.inAvailList = false;
-    }
-
-    static void linkEmptyIn(Segment*& head, Segment*& tail, std::uint32_t& count,
-                            Segment& seg, std::uint64_t nowMs) noexcept {
-        if (seg.inEmptyList) return;
-        seg.becameEmptyMs = nowMs;
-        seg.emptyPrev = tail;
-        seg.emptyNext = nullptr;
-        if (tail) tail->emptyNext = &seg;
-        else head = &seg;
-        tail = &seg;
-        seg.inEmptyList = true;
-        ++count;
-    }
-
-    static void unlinkEmptyIn(Segment*& head, Segment*& tail, std::uint32_t& count,
-                              Segment& seg) noexcept {
-        if (!seg.inEmptyList) return;
-        if (seg.emptyPrev) seg.emptyPrev->emptyNext = seg.emptyNext;
-        else head = seg.emptyNext;
-        if (seg.emptyNext) seg.emptyNext->emptyPrev = seg.emptyPrev;
-        else tail = seg.emptyPrev;
-        seg.emptyPrev = nullptr;
-        seg.emptyNext = nullptr;
-        seg.inEmptyList = false;
-        if (count > 0) --count;
-    }
-
-    static void removeFromSortedIn(std::vector<Segment*>& sorted, Segment* seg) noexcept {
-        auto it = std::lower_bound(
-            sorted.begin(), sorted.end(), seg->data,
-            [](const Segment* s, const unsigned char* addr) { return s->data < addr; });
-        if (it != sorted.end() && *it == seg) sorted.erase(it);
-    }
-
-    Segment* allocateSegmentLocked(std::vector<Segment*>& sorted,
-                                   std::uint32_t& nextPagesHint,
-                                   std::uint32_t numaNode) {
-        const std::size_t pageSize = segmented_pool_detail::osPageSize();
-        const std::size_t basePages = pages_per_segment_base_;
-        std::size_t nextPages = basePages;
-        if (!sorted.empty() && growth_factor_ > 1.0f) {
-            if (nextPagesHint == 0) nextPagesHint = pages_per_segment_base_;
-            double target = static_cast<double>(nextPagesHint) * static_cast<double>(growth_factor_);
-            constexpr double maxU32 = static_cast<double>(std::numeric_limits<std::uint32_t>::max());
-            std::size_t pages = target >= maxU32
-                ? std::numeric_limits<std::uint32_t>::max()
-                : static_cast<std::size_t>(target);
-            if (pages < nextPagesHint) pages = nextPagesHint;
-            if (pages < basePages) pages = basePages;
-            std::size_t rem = pages % basePages;
-            if (rem && pages <= std::numeric_limits<std::uint32_t>::max() - (basePages - rem)) {
-                pages += (basePages - rem);
-            }
-            nextPages = pages;
-        }
-        if (nextPages > std::numeric_limits<std::size_t>::max() / pageSize) {
-            throw std::bad_alloc();
-        }
-        const std::size_t seg_bytes = nextPages * pageSize;
-        const auto capacity = static_cast<std::uint32_t>(seg_bytes / slotStride());
-        const NumaPolicy policy = numaPolicy();
-        Segment* seg = nullptr;
-        auto* arenaSet = huge_arena_set_.load(std::memory_order_acquire);
-        if (arenaSet && alignof(T) <= pageSize) {
-            if (auto* arena = arenaSet->arenaFor(numaNode, policy)) {
-                auto extent = arena->allocate(seg_bytes);
-                seg = new Segment(std::move(extent), capacity, seg_bytes);
-            }
-        }
-        if (!seg && policy != NumaPolicy::Off && alignof(T) <= pageSize) {
-            if (auto* mapped = static_cast<unsigned char*>(
-                    multi_platforms::numa_alloc_pages(seg_bytes, numaNode, policy))) {
-                try {
-                    seg = new Segment(mapped, capacity, seg_bytes, true);
-                } catch (...) {
-                    multi_platforms::numa_free_pages(mapped, seg_bytes);
-                    throw;
-                }
-            }
-        }
-        if (!seg) {
-            unsigned char* raw = static_cast<unsigned char*>(allocateStorage(seg_bytes));
-            try {
-                seg = new Segment(raw, capacity, seg_bytes, false);
-            } catch (...) {
-                freeStorage(raw);
-                throw;
-            }
-        }
-        try {
-            auto pos = std::lower_bound(
-                sorted.begin(), sorted.end(), seg->data,
-                [](const Segment* s, const unsigned char* addr) { return s->data < addr; });
-            sorted.insert(pos, seg);
-        } catch (...) {
-            destroySegment(seg);
-            throw;
-        }
-        nextPagesHint = static_cast<std::uint32_t>(nextPages);
-        return seg;
-    }
-
-    void* takeSlotFromShard(Shard& shard) {
-        if (!shard.availHead) {
-            Segment* seg = allocateSegmentLocked(
-                shard.sortedSegments, shard.nextPagesHint, shard.numaNode);
-            shard.segmentCount.store(
-                static_cast<std::uint32_t>(shard.sortedSegments.size()),
-                std::memory_order_release);
-            linkAvailIn(shard.availHead, *seg);
-        }
-        Segment& seg = *shard.availHead;
-        if (seg.inEmptyList) unlinkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, seg);
-        void* slot = nullptr;
-        if (seg.freeHead) {
-            slot = seg.freeHead;
-            std::memcpy(&seg.freeHead, slot, sizeof(seg.freeHead));
-        } else {
-            slot = initializeSlot(seg);
-        }
-        ++seg.usedCount;
-        ++shard.liveCount;
-        if (seg.usedCount == seg.capacity) unlinkAvailIn(shard.availHead, seg);
-        return slot;
-    }
-
-    Segment* returnSlotToShard(Shard& shard, Segment* seg, void* slot) noexcept {
-        std::memcpy(slot, &seg->freeHead, sizeof(seg->freeHead));
-        seg->freeHead = slot;
-        const bool wasFull = (seg->usedCount == seg->capacity);
-        if (seg->usedCount > 0) --seg->usedCount;
-        if (shard.liveCount > 0) --shard.liveCount;
-        if (wasFull) linkAvailIn(shard.availHead, *seg);
-        if (seg->usedCount == 0) {
-            linkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, *seg, poolNowMs());
-            const bool autoReclaim = shardCtrl_->autoReclaimEnabled.load(std::memory_order_acquire);
-            const std::uint32_t maxIdle = shardCtrl_->autoReclaimMaxIdle.load(std::memory_order_relaxed);
-            if (autoReclaim && shard.emptyCount > maxIdle) {
-                Segment* victim = shard.emptyHead;
-                if (victim && victim->usedCount == 0) {
-                    unlinkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, *victim);
-                    unlinkAvailIn(shard.availHead, *victim);
-                    removeFromSortedIn(shard.sortedSegments, victim);
-                    shard.segmentCount.store(
-                        static_cast<std::uint32_t>(shard.sortedSegments.size()),
-                        std::memory_order_release);
-                    ++shard.reclaimedSegments;
-                    shard.reclaimedBytes += victim->storageBytes;
-                    return victim;
-                }
-            }
-        }
-        return nullptr;
-    }
-
-    void collectEmptyShardLocked(Shard& shard,
-                                 std::uint64_t nowMs,
-                                 const PoolReclaimPolicy& policy,
-                                 Segment*& toDeleteHead,
-                                 PoolReclaimResult& result) noexcept {
-        Segment* seg = shard.emptyHead;
-        while (seg && shard.emptyCount > policy.keepIdleSegments) {
-            if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) break;
-            Segment* next = seg->emptyNext;
-            if (seg->usedCount != 0) {
-                unlinkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, *seg);
-                seg = next;
-                continue;
-            }
-            if (policy.idleCooldownMs > 0 &&
-                (nowMs < seg->becameEmptyMs || nowMs - seg->becameEmptyMs < policy.idleCooldownMs)) {
-                break;
-            }
-            unlinkEmptyIn(shard.emptyHead, shard.emptyTail, shard.emptyCount, *seg);
-            unlinkAvailIn(shard.availHead, *seg);
-            removeFromSortedIn(shard.sortedSegments, seg);
-            shard.segmentCount.store(
-                static_cast<std::uint32_t>(shard.sortedSegments.size()),
-                std::memory_order_release);
-            ++shard.reclaimedSegments;
-            shard.reclaimedBytes += seg->storageBytes;
-            ++result.segments;
-            result.bytes += seg->storageBytes;
-            seg->reclaimNext = toDeleteHead;
-            toDeleteHead = seg;
-            seg = next;
-        }
-    }
-
-    void* atomicTakeFromShards() {
-        auto locked = acquireShardForAlloc();
-        return takeSlotFromShard(*locked.shard);
-    }
-
-    void atomicReturnToShards(void* slot) noexcept {
-        auto& ctrl = *shardCtrl_;
-        const std::size_t active = ctrl.activeShards.load(std::memory_order_acquire);
-        const std::size_t prefRaw = tlsPreferredShard();
-        const std::size_t preferred = active > 0 ? (prefRaw < active ? prefRaw : 0) : 0;
-        Segment* victim = nullptr;
-        if (active > 0) {
-            if (auto* shard = ctrl.shards[preferred].load(std::memory_order_acquire);
-                shard && shard->segmentCount.load(std::memory_order_acquire) > 0) {
-                LockGuard sg(shard->lock);
-                if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
-                    victim = returnSlotToShard(*shard, seg, slot);
-                    if (victim) {
-                        goto done;
-                    }
-                    return;
-                }
-            }
-            const std::size_t upper = ctrl.activeShards.load(std::memory_order_acquire);
-            for (std::size_t s = 0; s < upper; ++s) {
-                if (s == preferred) continue;
-                auto* shard = ctrl.shards[s].load(std::memory_order_acquire);
-                if (!shard || shard->segmentCount.load(std::memory_order_acquire) == 0) continue;
-                LockGuard sg(shard->lock);
-                if (auto* seg = findSegmentIn(shard->sortedSegments, slot)) {
-                    victim = returnSlotToShard(*shard, seg, slot);
-                    goto done;
-                }
-            }
-        }
-        {
-            LockGuard g(lock_);
-            victim = returnSlot(slot);
-        }
-    done:
-        if (victim) destroySegment(victim);
-    }
-
-    static void destroySegmentList(Segment* head) noexcept {
-        while (head) {
-            Segment* next = head->reclaimNext;
-            head->reclaimNext = nullptr;
-            destroySegment(head);
-            head = next;
-        }
-    }
-
-    static void destroySegment(Segment* seg) noexcept {
-        if (!seg) return;
-        if (seg->heap_data) {
-            if (seg->numaMapped) {
-                multi_platforms::numa_free_pages(seg->heap_data, seg->storageBytes);
-            } else {
-                freeStorage(seg->heap_data);
-            }
-            seg->heap_data = nullptr;
-        }
-        seg->data = nullptr;
-        delete seg;
-    }
-
-    void linkAvail(Segment& seg) noexcept {
-        if (seg.inAvailList) return;
-        seg.availPrev = nullptr;
-        seg.availNext = availHead_;
-        if (availHead_) availHead_->availPrev = &seg;
-        availHead_ = &seg;
-        seg.inAvailList = true;
-    }
-
-    void unlinkAvail(Segment& seg) noexcept {
-        if (!seg.inAvailList) return;
-        if (seg.availPrev) seg.availPrev->availNext = seg.availNext;
-        else availHead_ = seg.availNext;
-        if (seg.availNext) seg.availNext->availPrev = seg.availPrev;
-        seg.availPrev = nullptr;
-        seg.availNext = nullptr;
-        seg.inAvailList = false;
-    }
-
-    void linkEmpty(Segment& seg, std::uint64_t nowMs) noexcept {
-        if (seg.inEmptyList) return;
-        seg.becameEmptyMs = nowMs;
-        seg.emptyPrev = emptyTail_;
-        seg.emptyNext = nullptr;
-        if (emptyTail_) emptyTail_->emptyNext = &seg;
-        else emptyHead_ = &seg;
-        emptyTail_ = &seg;
-        seg.inEmptyList = true;
-        ++empty_count_;
-    }
-
-    void unlinkEmpty(Segment& seg) noexcept {
-        if (!seg.inEmptyList) return;
-        // Frequent last-free / first-reuse cycle. The sole entry has no neighbours.
-        if (empty_count_ == 1) {
-            emptyHead_ = emptyTail_ = nullptr;
-            empty_count_ = 0;
-            seg.inEmptyList = false;
             return;
         }
-        if (seg.emptyPrev) seg.emptyPrev->emptyNext = seg.emptyNext;
-        else emptyHead_ = seg.emptyNext;
-        if (seg.emptyNext) seg.emptyNext->emptyPrev = seg.emptyPrev;
-        else emptyTail_ = seg.emptyPrev;
-        seg.emptyPrev = nullptr;
-        seg.emptyNext = nullptr;
-        seg.inEmptyList = false;
-        if (empty_count_ > 0) --empty_count_;
-    }
-
-    void removeFromSorted(Segment* seg) noexcept {
-        auto it = std::lower_bound(
-            sortedSegments_.begin(), sortedSegments_.end(), seg->data,
-            [](const Segment* s, const unsigned char* addr) { return s->data < addr; });
-        if (it != sortedSegments_.end() && *it == seg) {
-            sortedSegments_.erase(it);
+        if (seg->state == Segment::kStateFull) {
+            unlinkList(tls.fullHead, seg);
+            seg->state = Segment::kStatePartial;
+            linkList(tls.partialHead, seg);
         }
     }
 
-    Segment* findSegment(void* slot) const noexcept {
-        const auto* addr = static_cast<const unsigned char*>(slot);
-        if (sortedSegments_.size() == 1) {
-            auto* seg = sortedSegments_.front();
-            return addr >= seg->data && addr < seg->data + seg->storageBytes ? seg : nullptr;
+    // ---- Global TLS slow path: harvest -> partial -> full(remote) -> abandoned -> empty -> mapSegment ----
+    [[gnu::noinline]] T* slowGlobalAllocate() {
+        auto& tls = tlsGlobalState();
+        if (!tls.registered) {
+            (void)tlsExitHook();
+            tls.registered = true;
         }
-        auto it = std::upper_bound(
-            sortedSegments_.begin(), sortedSegments_.end(), addr,
-            [](const unsigned char* a, const Segment* s) { return a < s->data; });
-        if (it == sortedSegments_.begin()) return nullptr;
-        --it;
-        Segment* seg = *it;
-        if (addr >= seg->data && addr < seg->data + seg->storageBytes) return seg;
-        return nullptr;
-    }
+        const auto& ctx = bh_pool::poolThreadContext();
+        const std::uint32_t domainIndex = ctx.bound
+            ? static_cast<std::uint32_t>(ctx.clusterIndex)
+            : 0u;
+        const std::uint32_t domainSlot = domainIndex % kMaxDomains;
+        const std::uint32_t ownerShard = ctx.bound
+            ? static_cast<std::uint32_t>(ctx.localShardId)
+            : 0u;
+        const std::uint32_t numaNode = ctx.bound
+            ? ctx.numaNode
+            : ((numaPolicy() != NumaPolicy::Off && bh_pool::detail::OSPageAllocator::numaNodes() > 1)
+                   ? bh_pool::detail::OSPageAllocator::currentNode()
+                   : 0u);
+        tls.domainSlot = domainSlot;
+        tls.domainIndex = domainIndex;
+        tls.ownerShard = ownerShard;
+        tls.numaNode = numaNode;
 
-    void collectEmptyLocked(std::uint64_t nowMs,
-                            const PoolReclaimPolicy& policy,
-                            Segment*& toDeleteHead,
-                            PoolReclaimResult& result) noexcept {
-        Segment* seg = emptyHead_;
-        while (seg && empty_count_ > policy.keepIdleSegments) {
-            if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
-                break;
+        if (!hotTls_.ownerId) {
+            hotTls_.ownerId = segmented_pool_detail::currentThreadOwnerId();
+        }
+        const std::uint64_t myId = hotTls_.ownerId;
+
+        // 1. Harvest remote frees on current active segment.
+        Segment* active = tls.active;
+        if (!active->isSentinel) {
+            (void)harvestRemote(active);
+            if (hasLocalOrBump(active)) {
+                hotTls_.active = active;
+                return static_cast<T*>(popFromSegment(active));
             }
+            // Active segment is completely full; park it on fullHead.
+            active->state = Segment::kStateFull;
+            linkList(tls.fullHead, active);
+            tls.active = &emptySentinel();
+            hotTls_.active = nullptr;
+        }
+
+        // 2. Check thread's partial segments (prefer same domain).
+        for (Segment* s = tls.partialHead; s; s = s->listNext) {
+            if (!hasLocalOrBump(s)) (void)harvestRemote(s);
+            if (hasLocalOrBump(s)) {
+                unlinkList(tls.partialHead, s);
+                s->state = Segment::kStateActive;
+                tls.active = s;
+                hotTls_.active = s;
+                return static_cast<T*>(popFromSegment(s));
+            }
+        }
+
+        // 3. Probe fullHead for segments that have received remote frees.
+        for (Segment* s = tls.fullHead; s;) {
+            Segment* next = s->listNext;
+            if (s->remotePending || s->remoteFree.load(std::memory_order_relaxed) != nullptr) {
+                (void)harvestRemote(s);
+                if (hasLocalOrBump(s)) {
+                    unlinkList(tls.fullHead, s);
+                    s->state = Segment::kStateActive;
+                    tls.active = s;
+                    hotTls_.active = s;
+                    return static_cast<T*>(popFromSegment(s));
+                }
+            }
+            s = next;
+        }
+
+        // 4. Adopt an abandoned or empty segment from this L3/NUMA domain.
+        Domain* domain = getOrCreateDomain(domainSlot, numaNode);
+        {
+            LockGuard dg(domain->lock);
+            // Prefer abandoned segment matching exact domainIndex.
+            for (Segment* s = domain->abandonedHead; s;) {
+                Segment* next = s->listNext;
+                if (s->domainIndex == domainIndex) {
+                    (void)harvestRemote(s);
+                    if (s->used.load(std::memory_order_relaxed) == 0) {
+                        unlinkList(domain->abandonedHead, s);
+                        s->owner.store(myId, std::memory_order_release);
+                        s->state = Segment::kStateActive;
+                        restoreSegmentData(*s);
+                        tls.active = s;
+                        hotTls_.active = s;
+                        return static_cast<T*>(popFromSegment(s));
+                    }
+                    if (hasLocalOrBump(s)) {
+                        unlinkList(domain->abandonedHead, s);
+                        s->owner.store(myId, std::memory_order_release);
+                        s->state = Segment::kStateActive;
+                        tls.active = s;
+                        hotTls_.active = s;
+                        return static_cast<T*>(popFromSegment(s));
+                    }
+                }
+                s = next;
+            }
+            // Reuse an empty segment from this domain.
+            if (domain->emptyHead) {
+                Segment* s = domain->emptyHead;
+                unlinkEmpty(domain->emptyHead, domain->emptyTail, domain->emptyCount, s);
+                s->domainIndex = domainIndex;
+                s->ownerShard = ownerShard;
+                s->owner.store(myId, std::memory_order_release);
+                s->state = Segment::kStateActive;
+                restoreSegmentData(*s);
+                tls.active = s;
+                hotTls_.active = s;
+                return static_cast<T*>(popFromSegment(s));
+            }
+        }
+
+        // 5. Map a fresh kSegSpan-aligned segment outside domain lock.
+        Segment* fresh = mapFreshSegment(numaNode, domainIndex, ownerShard, false);
+        fresh->owner.store(myId, std::memory_order_release);
+        fresh->state = Segment::kStateActive;
+        {
+            LockGuard dg(domain->lock);
+            linkAll(domain->allHead, fresh);
+#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
+            domain->counters.allocations.fetch_add(1, std::memory_order_relaxed);
+#endif
+        }
+        tls.active = fresh;
+        hotTls_.active = fresh;
+        return static_cast<T*>(popFromSegment(fresh));
+    }
+
+    // ---- Thread exit / unbind: abandon all owned segments back to domain pools ----
+    static void abandonGlobalTls() noexcept {
+        auto& tls = tlsGlobalState();
+        const std::uint64_t nowMs = poolNowMs();
+
+        auto abandonOne = [nowMs](Segment* seg) noexcept {
+            if (!seg || seg->isSentinel) return;
+            harvestAllRemote(seg);
+            seg->owner.store(kAbandonedOwner, std::memory_order_release);
+            if (!seg->pool || !seg->pool->ctrl_) return;
+            const std::size_t slotIdx = seg->domainIndex % kMaxDomains;
+            auto* d = seg->pool->ctrl_->domains[slotIdx].load(std::memory_order_acquire);
+            if (!d) return;
+            LockGuard dg(d->lock);
+            if (seg->used.load(std::memory_order_relaxed) == 0) {
+                linkEmpty(d->emptyHead, d->emptyTail, d->emptyCount, seg, nowMs);
+            } else {
+                seg->state = Segment::kStateAbandoned;
+                linkList(d->abandonedHead, seg);
+            }
+        };
+
+        Segment* active = tls.active;
+        tls.active = &emptySentinel();
+        hotTls_.active = nullptr;
+        abandonOne(active);
+
+        Segment* s = tls.partialHead;
+        tls.partialHead = nullptr;
+        while (s) {
+            Segment* next = s->listNext;
+            s->listPrev = s->listNext = nullptr;
+            abandonOne(s);
+            s = next;
+        }
+
+        s = tls.fullHead;
+        tls.fullHead = nullptr;
+        while (s) {
+            Segment* next = s->listNext;
+            s->listPrev = s->listNext = nullptr;
+            abandonOne(s);
+            s = next;
+        }
+    }
+
+    // ---- Explicit (non-singleton) multi-threaded pool allocation ----
+    void* explicitAtomicAllocate() {
+        const auto& ctx = bh_pool::poolThreadContext();
+        const std::uint32_t domainIndex = ctx.bound
+            ? static_cast<std::uint32_t>(ctx.clusterIndex)
+            : 0u;
+        const std::uint32_t domainSlot = domainIndex % kMaxDomains;
+        const std::uint32_t ownerShard = ctx.bound
+            ? static_cast<std::uint32_t>(ctx.localShardId)
+            : 0u;
+        const std::uint32_t numaNode = ctx.bound
+            ? ctx.numaNode
+            : ((numaPolicy() != NumaPolicy::Off && bh_pool::detail::OSPageAllocator::numaNodes() > 1)
+                   ? bh_pool::detail::OSPageAllocator::currentNode()
+                   : 0u);
+        Domain* domain = getOrCreateDomain(domainSlot, numaNode);
+        {
+            LockGuard dg(domain->lock);
+            for (Segment* s = domain->abandonedHead; s;) {
+                Segment* next = s->listNext;
+                if (!hasLocalOrBump(s)) (void)harvestRemote(s);
+                if (hasLocalOrBump(s)) {
+                    return popFromSegment(s);
+                }
+                s = next;
+            }
+            if (domain->emptyHead) {
+                Segment* s = domain->emptyHead;
+                unlinkEmpty(domain->emptyHead, domain->emptyTail, domain->emptyCount, s);
+                restoreSegmentData(*s);
+                s->state = Segment::kStateAbandoned;
+                linkList(domain->abandonedHead, s);
+                return popFromSegment(s);
+            }
+        }
+        Segment* fresh = mapFreshSegment(numaNode, domainIndex, ownerShard, false);
+        fresh->owner.store(kAbandonedOwner, std::memory_order_release);
+        fresh->state = Segment::kStateAbandoned;
+        void* p = popFromSegment(fresh);
+        {
+            LockGuard dg(domain->lock);
+            linkAll(domain->allHead, fresh);
+            linkList(domain->abandonedHead, fresh);
+        }
+        return p;
+    }
+
+    // ---- Single-threaded / ThreadLocal pool fast path ----
+    void* takeSlotLocal() {
+        Segment* seg = activeSeg_;
+        void* p = seg->localFree;
+        if (__builtin_expect(p != nullptr, 1)) {
+            std::memcpy(&seg->localFree, p, sizeof(void*));
+            seg->used.store(seg->used.load(std::memory_order_relaxed) + 1,
+                            std::memory_order_relaxed);
+            ++live_count_;
+            return p;
+        }
+        if (__builtin_expect(seg->bump < seg->end, 1)) {
+            p = seg->bump;
+            seg->bump += kSlotSize;
+            seg->used.store(seg->used.load(std::memory_order_relaxed) + 1,
+                            std::memory_order_relaxed);
+            ++live_count_;
+            return p;
+        }
+        return takeSlotLocalSlow();
+    }
+
+    [[gnu::noinline]] void* takeSlotLocalSlow() {
+        Segment* active = activeSeg_;
+        if (!active->isSentinel) {
+            (void)harvestRemote(active);
+            if (hasLocalOrBump(active)) {
+                ++live_count_;
+                return popFromSegment(active);
+            }
+            active->state = Segment::kStateFull;
+        }
+        // Check partial segments.
+        if (localPartialHead_) {
+            Segment* s = localPartialHead_;
+            unlinkList(localPartialHead_, s);
+            s->state = Segment::kStateActive;
+            activeSeg_ = s;
+            ++live_count_;
+            return popFromSegment(s);
+        }
+        // Reuse an empty segment.
+        if (emptyHead_) {
+            Segment* s = emptyHead_;
+            unlinkEmpty(emptyHead_, emptyTail_, empty_count_, s);
+            restoreSegmentData(*s);
+            s->state = Segment::kStateActive;
+            activeSeg_ = s;
+            ++live_count_;
+            return popFromSegment(s);
+        }
+        // Map a fresh segment.
+        const std::uint32_t node = (numaPolicy() != NumaPolicy::Off &&
+                                    bh_pool::detail::OSPageAllocator::numaNodes() > 1)
+            ? bh_pool::detail::OSPageAllocator::currentNode()
+            : 0u;
+        Segment* fresh = mapFreshSegment(node, 0, 0, true);
+        fresh->owner.store(segmented_pool_detail::currentThreadOwnerId(), std::memory_order_release);
+        fresh->state = Segment::kStateActive;
+        linkAll(localSegHead_, fresh);
+        ++local_seg_count_;
+        activeSeg_ = fresh;
+        ++live_count_;
+        return popFromSegment(fresh);
+    }
+
+    void returnSlotLocal(void* slot) noexcept {
+        Segment* seg = segmentFromPtr(slot);
+        std::memcpy(slot, &seg->localFree, sizeof(void*));
+        seg->localFree = slot;
+        const std::uint32_t newUsed = seg->used.load(std::memory_order_relaxed) - 1;
+        seg->used.store(newUsed, std::memory_order_relaxed);
+        onLocalPoolFree(seg, newUsed);
+    }
+
+    void onLocalPoolFree(Segment* seg, std::uint32_t newUsed) noexcept {
+        if (live_count_ > 0) --live_count_;
+        if (newUsed == 0 && seg != activeSeg_) {
+            if (seg->state == Segment::kStatePartial) unlinkList(localPartialHead_, seg);
+            linkEmpty(emptyHead_, emptyTail_, empty_count_, seg, poolNowMs());
+            if (policy_.autoReclaimOnRelease && empty_count_ > policy_.maxIdleSegments) {
+                Segment* victim = emptyHead_;
+                if (victim && victim->used.load(std::memory_order_relaxed) == 0) {
+                    unlinkEmpty(emptyHead_, emptyTail_, empty_count_, victim);
+                    unlinkAll(localSegHead_, victim);
+                    if (local_seg_count_ > 0) --local_seg_count_;
+                    ++reclaimed_segments_;
+                    reclaimed_bytes_ += kSegSpan;
+                    auto mapping = victim->mapping;
+                    bh_pool::detail::OSPageAllocator::unmap(mapping);
+                }
+            }
+            return;
+        }
+        if (seg->state == Segment::kStateFull) {
+            seg->state = Segment::kStatePartial;
+            linkList(localPartialHead_, seg);
+        }
+    }
+
+    void collectEmptyLocal(std::uint64_t nowMs,
+                           const PoolReclaimPolicy& policy,
+                           VictimList& victims,
+                           PoolReclaimResult& result) noexcept {
+        // Count an empty activeSeg_ toward emptyHead_ when reclaiming so
+        // keepIdleSegments accurately bounds total idle segments.
+        if (activeSeg_ && !activeSeg_->isSentinel &&
+            activeSeg_->used.load(std::memory_order_relaxed) == 0) {
+            Segment* s = activeSeg_;
+            activeSeg_ = &emptySentinel();
+            linkEmpty(emptyHead_, emptyTail_, empty_count_, s, nowMs);
+        }
+        const auto purgeDelay = std::min<std::uint64_t>(1000, policy.idleCooldownMs);
+        Segment* seg = emptyHead_;
+        while (seg) {
             Segment* next = seg->emptyNext;
-            if (seg->usedCount != 0) {
-                unlinkEmpty(*seg);
+            if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) break;
+            const bool pastUnmap = (policy.idleCooldownMs == 0) ||
+                (nowMs >= seg->becameEmptyMs && nowMs - seg->becameEmptyMs >= policy.idleCooldownMs);
+            if (empty_count_ > policy.keepIdleSegments && pastUnmap &&
+                seg->used.load(std::memory_order_relaxed) == 0) {
+                unlinkEmpty(emptyHead_, emptyTail_, empty_count_, seg);
+                unlinkAll(localSegHead_, seg);
+                if (local_seg_count_ > 0) --local_seg_count_;
+                ++reclaimed_segments_;
+                reclaimed_bytes_ += kSegSpan;
+                ++result.segments;
+                result.bytes += kSegSpan;
+                victims.push(seg->mapping);
                 seg = next;
                 continue;
             }
-            if (policy.idleCooldownMs > 0 &&
-                (nowMs < seg->becameEmptyMs || nowMs - seg->becameEmptyMs < policy.idleCooldownMs)) {
-                break;
+            if (!seg->purged.load(std::memory_order_relaxed) &&
+                seg->used.load(std::memory_order_relaxed) == 0 &&
+                nowMs >= seg->becameEmptyMs &&
+                nowMs - seg->becameEmptyMs >= purgeDelay) {
+                (void)purgeSegmentData(*seg);
             }
-            unlinkEmpty(*seg);
-            unlinkAvail(*seg);
-            removeFromSorted(seg);
-            ++reclaimed_segments_;
-            reclaimed_bytes_ += seg->storageBytes;
-            ++result.segments;
-            result.bytes += seg->storageBytes;
-            seg->reclaimNext = toDeleteHead;
-            toDeleteHead = seg;
             seg = next;
         }
-    }
-
-    // 分配和回收操作的具体实现
-    // The specific implementation of allocation and recycling operations
-
-    void* takeSlot() {
-        if (!availHead_) add_segment_();
-        Segment& seg = *availHead_;
-        if (seg.inEmptyList) unlinkEmpty(seg);
-        void* slot = nullptr;
-        if (seg.freeHead) {
-            slot = seg.freeHead;
-            std::memcpy(&seg.freeHead, slot, sizeof(seg.freeHead));
-        } else {
-            slot = initializeSlot(seg);
-        }
-        ++seg.usedCount;
-        ++live_count_;
-        if (seg.usedCount == seg.capacity) unlinkAvail(seg);
-        return slot;
-    }
-
-    Segment* returnSlot(void* slot) noexcept {
-        Segment* seg = findSegment(slot);
-        if (!seg) return nullptr;
-        std::memcpy(slot, &seg->freeHead, sizeof(seg->freeHead));
-        seg->freeHead = slot;
-        const bool wasFull = (seg->usedCount == seg->capacity);
-        if (seg->usedCount > 0) --seg->usedCount;
-        if (live_count_ > 0) --live_count_;
-        if (wasFull) linkAvail(*seg);
-        if (seg->usedCount == 0) {
-            linkEmpty(*seg, poolNowMs());
-            if (policy_.autoReclaimOnRelease && empty_count_ > policy_.maxIdleSegments) {
-                Segment* victim = emptyHead_;
-                if (victim && victim->usedCount == 0) {
-                    unlinkEmpty(*victim);
-                    unlinkAvail(*victim);
-                    removeFromSorted(victim);
-                    ++reclaimed_segments_;
-                    reclaimed_bytes_ += victim->storageBytes;
-                    return victim;
-                }
-            }
-        }
-        return nullptr;
-    }
-
-    static std::uint32_t compute_min_pages(std::size_t requested) noexcept {
-        const std::size_t pageSize = segmented_pool_detail::osPageSize();
-        const auto maxStride = kSlotSize + kOwnerPrefix;
-        const auto needed = maxStride / pageSize + (maxStride % pageSize != 0);
-        const std::size_t pages = std::max(needed, requested);
-        return static_cast<std::uint32_t>(
-            std::min<std::size_t>(pages, std::numeric_limits<std::uint32_t>::max()));
-    }
-
-    static void* allocateStorage(std::size_t bytes) {
-        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
-            return ::operator new(bytes, std::align_val_t{alignof(T)});
-        return ::operator new(bytes);
-    }
-
-    static void freeStorage(void* data) noexcept {
-        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
-            ::operator delete(data, std::align_val_t{alignof(T)});
-        else
-            ::operator delete(data);
-    }
-
-    void add_segment_() {
-        const std::uint32_t numaNode = (numaPolicy() != NumaPolicy::Off)
-            ? multi_platforms::current_numa_node()
-            : 0u;
-        Segment* seg = allocateSegmentLocked(sortedSegments_, next_pages_hint_, numaNode);
-        linkAvail(*seg);
     }
 
     struct TypeConfigState {
         SpinLock lock;
         Config config = defaultConfig();
-        block_pool_detail::NumaHugePageArenaSet* arenaSet = nullptr;
     };
 
     static TypeConfigState& typeConfigState() {
-        static auto* const state = new TypeConfigState();
+        static auto* const state = bh_pool::detail::OSPageAllocator::create<TypeConfigState>();
         return *state;
     }
 
@@ -1855,34 +2122,27 @@ private:
         return ptr;
     }
 
-    void applyHugePageConfig(bool enabled, HugePageSize size,
-                             block_pool_detail::NumaHugePageArenaSet* arenaSet) noexcept {
-        LockGuard g(lock_);
-        huge_page_size_ = static_cast<std::uint8_t>(size);
-        huge_arena_set_.store(enabled ? arenaSet : nullptr, std::memory_order_release);
-    }
-
 private:
-    // Cache line 0 (64 bytes): single-thread hot fields + multi-thread shard control pointer.
-    Segment* availHead_ = nullptr;
+    // Cache line 0 (64 bytes): hot single-thread fields + control pointer.
+    Segment* activeSeg_ = &emptySentinel();
+    Segment* localSegHead_ = nullptr;
+    Segment* localPartialHead_ = nullptr;
     Segment* emptyHead_ = nullptr;
     Segment* emptyTail_ = nullptr;
-    std::vector<Segment*> sortedSegments_;
-    std::unique_ptr<ShardControl> shardCtrl_;
+    Control* ctrl_ = nullptr;
     std::uint32_t live_count_ = 0;
+    std::uint32_t local_seg_count_ = 0;
     std::uint32_t empty_count_ = 0;
+    bool isGlobal_ = false;
 
-    // Cache line 1 (64 bytes): cold growth/reclaim/config metadata.
-    std::atomic<block_pool_detail::NumaHugePageArenaSet*> huge_arena_set_{nullptr};
+    // Cache line 1 (64 bytes): cold policy/stats/config metadata.
     std::uint64_t reclaimed_bytes_ = 0;
     PoolReclaimPolicy policy_;
-    std::uint32_t pages_per_segment_base_ = 0;
-    std::uint32_t next_pages_hint_ = 0;
-    float growth_factor_ = 1.0f;
     std::uint32_t reclaimed_segments_ = 0;
-    std::uint8_t huge_page_size_ = static_cast<std::uint8_t>(HugePageSize::MiB2);
+    std::atomic<std::uint8_t> huge_page_size_{static_cast<std::uint8_t>(HugePageSize::MiB2)};
+    std::atomic<bool> use_huge_pages_{false};
     std::atomic<std::uint8_t> numa_policy_{
-        static_cast<std::uint8_t>(multi_platforms::default_numa_policy())
+        static_cast<std::uint8_t>(bh_pool::detail::OSPageAllocator::defaultNumaPolicy())
     };
     mutable SpinLock lock_;
 };
@@ -1898,13 +2158,11 @@ struct PooledObject {
     virtual ~PooledObject() = default;
     virtual void reset() {}
 
-    // 按类型默认作用域（Global 或 ThreadLocal）创建对象
     template <class... Args>
     static Derived* create(Args&&... args) {
         return create_in(SegmentedObjectPool<Derived>::defaultScope(), std::forward<Args>(args)...);
     }
 
-    // 显式指定作用域（Global 或 ThreadLocal）创建对象
     template <class... Args>
     static Derived* create_in(SegmentedObjectPoolScope scope, Args&&... args) {
         if (scope == SegmentedObjectPoolScope::ThreadLocal) {
@@ -1916,7 +2174,6 @@ struct PooledObject {
         return obj;
     }
 
-    // 在当前线程本地池中无锁创建对象
     template <class... Args>
     static Derived* create_local(Args&&... args) {
         auto& localPool = SegmentedObjectPool<Derived>::thread_local_instance();
@@ -1926,7 +2183,6 @@ struct PooledObject {
         return obj;
     }
 
-    // 线程安全版本的创建方法（始终走 Global 池）/ Thread-safe version of the create method
     template <class... Args>
     static Derived* atomic_create(Args&&... args) {
         auto* obj = SegmentedObjectPool<Derived>::instance().atomic_allocate(std::forward<Args>(args)...);
@@ -1935,7 +2191,157 @@ struct PooledObject {
         return obj;
     }
 
-    // 回收至所属池（自动匹配 Global 或 ThreadLocal）
+    // ---- Batch object creation / release (CRTP) ----
+    template <class... Args>
+    static std::size_t allocObjectsBatch(Derived** out, std::size_t count,
+                                           bool maximizeFragmentReuse = true,
+                                           const Args&... args) {
+        if (SegmentedObjectPool<Derived>::defaultScope() == SegmentedObjectPoolScope::ThreadLocal) {
+            return allocLocalObjectsBatch(out, count, maximizeFragmentReuse, args...);
+        }
+        auto& pool = SegmentedObjectPool<Derived>::instance();
+        const std::size_t got = pool.allocObjectsBatch(out, count, maximizeFragmentReuse, args...);
+        for (std::size_t i = 0; i < got; ++i) {
+            out[i]->owner_pool_ = &pool;
+            out[i]->thread_local_owned_ = false;
+        }
+        return got;
+    }
+
+    template <std::size_t N, class... Args>
+    static std::size_t allocObjectsBatch(std::array<Derived*, N>& out,
+                                           bool maximizeFragmentReuse = true,
+                                           const Args&... args) {
+        return allocObjectsBatch(out.data(), N, maximizeFragmentReuse, args...);
+    }
+
+    template <class... Args>
+    static std::size_t allocObjectsBatch(PooledVector<Derived*>& out, std::size_t count,
+                                           bool maximizeFragmentReuse = true,
+                                           const Args&... args) {
+        out.resize(count, nullptr);
+        try {
+            return allocObjectsBatch(out.data(), count, maximizeFragmentReuse, args...);
+        } catch (...) {
+            out.clear();
+            throw;
+        }
+    }
+
+    template <class... Args>
+    static std::size_t allocLocalObjectsBatch(Derived** out, std::size_t count,
+                                                bool maximizeFragmentReuse = true,
+                                                const Args&... args) {
+        auto& localPool = SegmentedObjectPool<Derived>::thread_local_instance();
+        const std::size_t got = localPool.allocObjectsBatch(out, count, maximizeFragmentReuse, args...);
+        for (std::size_t i = 0; i < got; ++i) {
+            out[i]->owner_pool_ = &localPool;
+            out[i]->thread_local_owned_ = true;
+        }
+        return got;
+    }
+
+    template <std::size_t N, class... Args>
+    static std::size_t allocLocalObjectsBatch(std::array<Derived*, N>& out,
+                                                bool maximizeFragmentReuse = true,
+                                                const Args&... args) {
+        return allocLocalObjectsBatch(out.data(), N, maximizeFragmentReuse, args...);
+    }
+
+    template <class... Args>
+    static std::size_t allocLocalObjectsBatch(PooledVector<Derived*>& out, std::size_t count,
+                                                bool maximizeFragmentReuse = true,
+                                                const Args&... args) {
+        out.resize(count, nullptr);
+        try {
+            return allocLocalObjectsBatch(out.data(), count, maximizeFragmentReuse, args...);
+        } catch (...) {
+            out.clear();
+            throw;
+        }
+    }
+
+    template <class... Args>
+    static std::size_t atomicAllocObjectsBatch(Derived** out, std::size_t count,
+                                                 bool maximizeFragmentReuse = true,
+                                                 const Args&... args) {
+        auto& pool = SegmentedObjectPool<Derived>::instance();
+        const std::size_t got = pool.atomicAllocObjectsBatch(out, count, maximizeFragmentReuse, args...);
+        for (std::size_t i = 0; i < got; ++i) {
+            out[i]->owner_pool_ = &pool;
+            out[i]->thread_local_owned_ = false;
+        }
+        return got;
+    }
+
+    template <std::size_t N, class... Args>
+    static std::size_t atomicAllocObjectsBatch(std::array<Derived*, N>& out,
+                                                 bool maximizeFragmentReuse = true,
+                                                 const Args&... args) {
+        return atomicAllocObjectsBatch(out.data(), N, maximizeFragmentReuse, args...);
+    }
+
+    template <class... Args>
+    static std::size_t atomicAllocObjectsBatch(PooledVector<Derived*>& out, std::size_t count,
+                                                 bool maximizeFragmentReuse = true,
+                                                 const Args&... args) {
+        out.resize(count, nullptr);
+        try {
+            return atomicAllocObjectsBatch(out.data(), count, maximizeFragmentReuse, args...);
+        } catch (...) {
+            out.clear();
+            throw;
+        }
+    }
+
+    static void deallocObjectsBatch(Derived* const* ptrs, std::size_t count) noexcept {
+        if (!ptrs || count == 0) return;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ptrs[i]) {
+                ptrs[i]->reset();
+                ptrs[i]->recycled_ = true;
+            }
+        }
+        if (SegmentedObjectPool<Derived>::defaultScope() == SegmentedObjectPoolScope::ThreadLocal) {
+            SegmentedObjectPool<Derived>::thread_local_instance().deallocObjectsBatch(ptrs, count);
+        } else {
+            SegmentedObjectPool<Derived>::instance().deallocObjectsBatch(ptrs, count);
+        }
+    }
+
+    template <std::size_t N>
+    static void deallocObjectsBatch(std::array<Derived*, N>& ptrs) noexcept {
+        deallocObjectsBatch(ptrs.data(), N);
+        ptrs.fill(nullptr);
+    }
+
+    static void deallocObjectsBatch(PooledVector<Derived*>& ptrs) noexcept {
+        deallocObjectsBatch(ptrs.data(), ptrs.size());
+        ptrs.clear();
+    }
+
+    static void atomicFreeObjectsBatch(Derived* const* ptrs, std::size_t count) noexcept {
+        if (!ptrs || count == 0) return;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ptrs[i]) {
+                ptrs[i]->reset();
+                ptrs[i]->recycled_ = true;
+            }
+        }
+        SegmentedObjectPool<Derived>::instance().atomicFreeObjectsBatch(ptrs, count);
+    }
+
+    template <std::size_t N>
+    static void atomicFreeObjectsBatch(std::array<Derived*, N>& ptrs) noexcept {
+        atomicFreeObjectsBatch(ptrs.data(), N);
+        ptrs.fill(nullptr);
+    }
+
+    static void atomicFreeObjectsBatch(PooledVector<Derived*>& ptrs) noexcept {
+        atomicFreeObjectsBatch(ptrs.data(), ptrs.size());
+        ptrs.clear();
+    }
+
     inline void recycle() {
         this->reset();
         recycled_ = true;
@@ -1943,7 +2349,6 @@ struct PooledObject {
         pool->deallocate(static_cast<Derived*>(this));
     }
 
-    // 线程安全版本的回收方法（ThreadLocal 所属对象则无锁归还至当前线程池）
     inline void atomic_recycle() {
         this->reset();
         recycled_ = true;

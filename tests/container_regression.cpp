@@ -214,12 +214,14 @@ void objectPoolReclaim() {
     pool.setReclaimPolicy(policy);
 
     std::vector<BigNode*> objs;
-    for (int i = 0; i < 160; ++i) {
+    const int count = static_cast<int>(
+        std::max<std::size_t>(160, SegmentedObjectPool<BigNode>::kSlotsPerSegment * 5 + 10));
+    for (int i = 0; i < count; ++i) {
         objs.push_back(pool.allocate(static_cast<std::uint64_t>(i + 1)));
     }
     const auto peak = pool.stats();
     check(peak.totalSegments >= 5, "object pool expected multiple segments");
-    check(peak.liveObjects == 160, "object pool live count mismatch");
+    check(peak.liveObjects == static_cast<std::uint32_t>(count), "object pool live count mismatch");
 
     // Release all but first object -> auto-reclaim should bound empty segments.
     for (std::size_t i = 1; i < objs.size(); ++i) pool.deallocate(objs[i]);
@@ -282,6 +284,100 @@ void objectPoolReclaim() {
           "object pool clearEpoch invalidated cache corrupted");
     globalObjPool.atomic_deallocate(second);
     globalObjPool.atomic_clear();
+
+    // Batch allocation & deallocation (local + cross-segment + fragment reuse + CRTP + smart ptrs).
+    {
+        SegmentedObjectPool<BigNode> batchPool(1, 1.0);
+        const std::size_t n = SegmentedObjectPool<BigNode>::kSlotsPerSegment * 2 + 17;
+        std::vector<BigNode*> batch(n, nullptr);
+        const std::size_t got = batchPool.allocObjectsBatch(
+            batch.data(), n, true, static_cast<std::uint64_t>(77));
+        check(got == n && batchPool.live() == n, "batch allocate count mismatch");
+        for (std::size_t i = 0; i < n; ++i) {
+            check(batch[i] && batch[i]->payload[0] == 77u && batch[i]->payload[63] == (77u ^ 0x55aa),
+                  "batch constructed item mismatch");
+        }
+        // Null entries are safely ignored.
+        BigNode* withNulls[4] = {nullptr, batch[0], nullptr, batch[1]};
+        batchPool.deallocObjectsBatch(withNulls, 4);
+        batch[0] = batch[1] = nullptr;
+        batchPool.deallocObjectsBatch(batch.data(), n);
+        check(batchPool.live() == 0, "batch deallocate leaked objects");
+        batchPool.reclaimIdle();
+        check(batchPool.stats().totalSegments == 0, "batch reclaimIdle left segments");
+
+        // Fragment reuse check: maximizeFragmentReuse=true reuses freed holes before bumping.
+        {
+            SegmentedObjectPool<BigNode> fragPool(1, 1.0);
+            std::array<BigNode*, 8> initial{};
+            fragPool.allocObjectsBatch(initial, true, static_cast<std::uint64_t>(11));
+            BigNode* holeA = initial[2];
+            BigNode* holeB = initial[5];
+            BigNode* holes[2] = {holeA, holeB};
+            fragPool.deallocObjectsBatch(holes, 2);
+            std::array<BigNode*, 2> reused{};
+            fragPool.allocObjectsBatch(reused, true, static_cast<std::uint64_t>(12));
+            check((reused[0] == holeB && reused[1] == holeA) ||
+                  (reused[0] == holeA && reused[1] == holeB),
+                  "maximizeFragmentReuse did not reuse freed slots");
+            check(fragPool.stats().totalSegments == 1, "maximizeFragmentReuse allocated extra segment");
+            initial[2] = reused[0];
+            initial[5] = reused[1];
+            fragPool.deallocObjectsBatch(initial);
+            fragPool.reclaimIdle();
+        }
+
+        // Contiguous mode (maximizeFragmentReuse=false) carves contiguous bump slice when available.
+        auto& gPool = SegmentedObjectPool<BigNode>::instance();
+        gPool.atomic_clear();
+        std::array<BigNode*, 16> warmup{};
+        gPool.atomicAllocObjectsBatch(warmup, false, static_cast<std::uint64_t>(87));
+        gPool.atomicFreeObjectsBatch(warmup);
+        PooledVector<BigNode*> gBatch;
+        const std::size_t gGot = gPool.atomicAllocObjectsBatch(
+            gBatch, 16, false, static_cast<std::uint64_t>(88));
+        check(gGot == 16 && gBatch.size() == 16, "global batch allocate count mismatch");
+        const auto stride = reinterpret_cast<std::uintptr_t>(gBatch[1]) - reinterpret_cast<std::uintptr_t>(gBatch[0]);
+        check(stride == ((sizeof(BigNode) + alignof(BigNode) - 1) & ~(alignof(BigNode) - 1)),
+              "global contiguous batch allocation lost contiguity");
+        std::thread consumer([&] {
+            gPool.atomicFreeObjectsBatch(gBatch);
+        });
+        consumer.join();
+        gPool.flushCurrentPoolCache();
+        gPool.atomic_reclaimIdle();
+        check(gPool.atomic_stats().liveObjects == 0, "global batch remote free leaked objects");
+
+        // CRTP PooledObject batch APIs (std::array & PooledVector).
+        std::array<BigNode*, 8> crtpArr{};
+        BigNode::allocObjectsBatch(crtpArr, true, static_cast<std::uint64_t>(55));
+        check(crtpArr[0]->payload[0] == 55u, "CRTP std::array batch mismatch");
+        BigNode::deallocObjectsBatch(crtpArr);
+        check(crtpArr[0] == nullptr, "CRTP std::array batch did not clear pointers");
+
+        PooledVector<BigNode*> crtpVec;
+        BigNode::atomicAllocObjectsBatch(crtpVec, 12, true, static_cast<std::uint64_t>(66));
+        check(crtpVec.size() == 12 && crtpVec[11]->payload[0] == 66u, "CRTP PooledVector batch mismatch");
+        BigNode::atomicFreeObjectsBatch(crtpVec);
+        check(crtpVec.empty(), "CRTP PooledVector batch did not clear");
+
+        // Smart-pointer batch APIs (unique & shared with combined control block).
+        std::array<SegmentedUniquePtr<BigNode>, 6> uArr;
+        makeUniqueBatch(uArr, true, static_cast<std::uint64_t>(33));
+        check(uArr[0] && uArr[5]->payload[0] == 33u, "makeUniqueBatch array mismatch");
+        PooledVector<SegmentedLocalUniquePtr<BigNode>> uVec;
+        makeUniqueLocalBatch(uVec, 6, true, static_cast<std::uint64_t>(34));
+        check(uVec.size() == 6 && uVec[3]->payload[0] == 34u, "makeUniqueLocalBatch vec mismatch");
+
+        std::array<std::shared_ptr<BigNode>, 6> sArr;
+        makeSharedBatch(sArr, true, static_cast<std::uint64_t>(44));
+        check(sArr[0] && sArr[0].use_count() == 1 && sArr[5]->payload[0] == 44u,
+              "makeSharedBatch array mismatch");
+        PooledVector<std::shared_ptr<BigNode>> sVec;
+        makeSharedLocalBatch(sVec, 6, true, static_cast<std::uint64_t>(45));
+        check(sVec.size() == 6 && sVec[2]->payload[0] == 45u,
+              "makeSharedLocalBatch vec mismatch");
+    }
 }
 
 void taggedInlineStringAndVector() {

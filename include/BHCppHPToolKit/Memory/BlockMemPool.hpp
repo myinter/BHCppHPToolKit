@@ -19,6 +19,7 @@
 #include "PoolReclaim.hpp"
 #include "PoolThreadContext.hpp"
 #include "PoolLocalCache.hpp"
+#include "BlockSizeClasses.hpp"
 #include "../MultiPlatforms/PlatformMemory.hpp"
 #include "../MultiThreadAndMutex/BHLocks.hpp"
 #include <atomic>
@@ -47,10 +48,24 @@ private:
 #endif
     struct Segment;
     struct Bucket;
-    struct CacheToken { Segment* segment = nullptr; std::uint32_t slot = 0; };
+    struct CacheToken {
+        Segment* segment = nullptr;
+        std::uint8_t* data = nullptr;
+        std::uint32_t slot = 0;
+    };
     struct CacheTag {};
-    static constexpr std::size_t kCacheKeys = 16;
-    using LocalCache = bh_pool::detail::PoolLocalCache<CacheTag, CacheToken, kCacheKeys>;
+    // Cache through 32 KiB; larger allocations go directly to their bucket.
+    static constexpr std::size_t kCacheKeys = 40;
+    struct CacheLink {
+        static void* address(CacheToken) noexcept;
+        static CacheToken token(void*) noexcept;
+        static std::size_t key(CacheToken) noexcept;
+        static std::size_t keyFromNode(void*) noexcept;
+        static constexpr std::size_t bytes(std::size_t key, std::size_t) noexcept {
+            return block_pool_detail::BlockSizeClasses::bytes(static_cast<unsigned>(key));
+        }
+    };
+    using LocalCache = bh_pool::detail::PoolLocalCache<CacheTag, CacheToken, kCacheKeys, 0, CacheLink>;
 
 public:
     template<typename T = uint8_t>
@@ -221,12 +236,12 @@ public:
     }
 
     static std::uint32_t numaNodeCount() noexcept {
-        return multi_platforms::numa_node_count();
+        return bh_pool::detail::OSPageAllocator::numaNodes();
     }
 
     // Automatically enables NumaPolicy::Preferred on multi-NUMA servers, Off on single-node/UMA hosts.
     static NumaPolicy defaultNumaPolicy() noexcept {
-        return multi_platforms::default_numa_policy();
+        return bh_pool::detail::OSPageAllocator::defaultNumaPolicy();
     }
 
     static void configureGlobalNumaPolicy(NumaPolicy policy) noexcept {
@@ -242,20 +257,21 @@ public:
         if (!supportsHugePages()) return false;
         static SmartLock configureLock;
         SmartLock::Guard guard(configureLock);
-        if (hugeArenaSet_.load(std::memory_order_relaxed))
+        if (hugePageShift_.load(std::memory_order_relaxed))
             throw std::logic_error("BlockMemPool HugeTLB is already enabled");
-        static auto* const arenaSet = new block_pool_detail::NumaHugePageArenaSet(
-            static_cast<int>(size));
-        // Eagerly probe node 0 mapping so configuration errors surface at startup.
-        (void)arenaSet->arenaFor(0, defaultNumaPolicy());
-        hugeArenaSet_.store(arenaSet, std::memory_order_release);
+        // Fail during configuration if the requested huge pages are unavailable.
+        const auto shift = static_cast<unsigned>(size);
+        auto probe = bh_pool::detail::OSPageAllocator::mapSegment(std::size_t{1} << shift, 0,
+                                                                  defaultNumaPolicy(), shift);
+        bh_pool::detail::OSPageAllocator::unmap(probe);
+        hugePageShift_.store(shift, std::memory_order_release);
         return true;
     }
 
     static BlockMemPool& global() {
         // Keep the global pool alive until process exit to avoid static destruction UAF.
         static auto* const pool = [] {
-            auto* p = new BlockMemPool(64, 4096, 1, true, 0, true);
+            auto* p = bh_pool::detail::OSPageAllocator::create<BlockMemPool>(16, 4096, 1, true, 0, true);
             p->cacheLifetimeSafe_ = true;
             return p;
         }();
@@ -270,14 +286,7 @@ public:
 
     // Drain this thread's reservations before collecting a benchmark sample
     // or retiring an event loop. Outstanding shared blocks remain valid.
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-    static void flushCurrentPoolCache() noexcept {
-        LocalCache::flushCurrent();
-        flushUnbound();
-    }
-#else
     static void flushCurrentPoolCache() noexcept { LocalCache::flushCurrent(); }
-#endif
 
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
     std::vector<bh_pool::PoolShardSample> localityStats() const {
@@ -286,7 +295,7 @@ public:
         for (std::size_t size = 0; size < bucketSlots; ++size)
             for (std::size_t shard = kMaxShards; shard < _shardCapacity; ++shard)
                 if (auto* b = _bucketPtrs[bucketSlot(size, shard)].load(std::memory_order_acquire))
-                    result.push_back(b->counters.sample(b->ownerCluster, size));
+                    result.push_back(b->counters.sample(b->ownerCluster, std::bit_width(b->blockSize - 1)));
         return result;
     }
 #endif
@@ -321,17 +330,15 @@ public:
           _shardCapacity(synchronized ? kMaxShards + (enableLocality ?
               // A pinned worker may see fewer CPUs than the launcher. Keep
               // room for every dense ID in its frozen registration context.
-              std::max(multi_platforms::getCPUCoreInfos().size() * bh_pool::poolShardsPerCpu,
+              std::max(static_cast<std::size_t>(std::max(1u, std::thread::hardware_concurrency())) * bh_pool::poolShardsPerCpu,
                        bh_pool::poolThreadContext().shardCount) : 0) : 1),
           _shardMask(synchronized
                          ? ((shardCount == 0
                                  ? std::max(kDefaultShards, recommendedShardCount())
                                  : normalizeShardCount(shardCount)) - 1)
                          : 0),
-          _buckets(std::make_unique<std::unique_ptr<Bucket>[]>(bucketSlots * _shardCapacity)),
-          _bucketPtrs(synchronized
-                          ? std::make_unique<std::atomic<Bucket*>[]>(bucketSlots * _shardCapacity)
-                          : nullptr) {
+          _buckets(bucketSlots * _shardCapacity),
+          _bucketPtrs(synchronized ? bucketSlots * _shardCapacity : 0) {
         if (_bucketPtrs) {
             const std::size_t totalSlots = bucketSlots * _shardCapacity;
             for (std::size_t i = 0; i < totalSlots; ++i) {
@@ -363,7 +370,8 @@ public:
         const std::size_t normalized = shardCount == 0
             ? recommendedShardCount()
             : normalizeShardCount(shardCount);
-        _shardMask.store(normalized - 1, std::memory_order_release);
+        if (_shardMask.exchange(normalized - 1, std::memory_order_acq_rel) != normalized - 1)
+            bh_pool::invalidatePoolRoutes();
         return normalized;
     }
 
@@ -373,7 +381,9 @@ public:
 
     void setNumaPolicy(NumaPolicy policy) noexcept {
         const NumaPolicy effective = supportsNuma() ? policy : NumaPolicy::Off;
-        numaPolicy_.store(static_cast<std::uint8_t>(effective), std::memory_order_release);
+        const auto value = static_cast<std::uint8_t>(effective);
+        if (numaPolicy_.exchange(value, std::memory_order_acq_rel) != value)
+            bh_pool::invalidatePoolRoutes();
     }
 
     BlockMemPool(const BlockMemPool&) = delete;
@@ -390,54 +400,84 @@ public:
 #ifdef BH_POOL_ALLOCATION_DIAGNOSTICS
         allocationRequests_.fetch_add(1, std::memory_order_relaxed);
 #endif
+        if (cacheLifetimeSafe_ && requestedBytes && requestedBytes <= maxBlockBytes) {
+            const auto key = block_pool_detail::BlockSizeClasses::index(requestedBytes);
+            CacheToken token;
+            if (LocalCache::fastPop(this, key, token)) [[likely]] {
+#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
+                if (token.segment->ownerCluster != std::numeric_limits<std::size_t>::max())
+                    token.segment->bucket->counters.allocations.fetch_add(1, std::memory_order_relaxed);
+#endif
+                return activateCached(token, requestedBytes, zeroInitialize);
+            }
+        }
+        return allocateSlow(requestedBytes, zeroInitialize);
+    }
+
+    // Experimental exclusive allocation. Return the exact pointer to this
+    // pool once. No Block may share or release it.
+    void* allocateRaw(std::size_t bytes) {
+        if (!bytes) return nullptr;
+        static_assert(alignof(RawHeader) <= 16);
+        if (bytes > maxBlockBytes - sizeof(RawHeader)) throw std::bad_alloc();
+        const auto total = bytes + sizeof(RawHeader);
+        CacheToken token;
+        ByteBlock block = LocalCache::fastPop(this, block_pool_detail::BlockSizeClasses::index(total), token)
+            ? activateCached(token, total, false, true)
+            : allocateSlow(total, false, true);
+        auto* header = ::new (block._data) RawHeader{block._segment, block.slotIndex()};
+        block.detach();
+        return header + 1;
+    }
+    void deallocateRaw(void* pointer) noexcept {
+        if (!pointer) return;
+        const auto header = *(static_cast<RawHeader*>(pointer) - 1);
+        if (header.segment->synchronized)
+            releaseShared(*header.segment, header.slot, reinterpret_cast<std::uint8_t*>(pointer) - sizeof(RawHeader));
+        else releaseLocal(*header.segment, header.slot);
+    }
+
+private:
+    struct alignas(std::max_align_t) RawHeader { Segment* segment; std::uint32_t slot; };
+    [[gnu::noinline]] ByteBlock allocateSlow(std::size_t requestedBytes, bool zeroInitialize, bool raw = false) {
         if (requestedBytes == 0) {
             return {};
         }
-        if (requestedBytes > std::numeric_limits<std::uint32_t>::max()) {
+        if (requestedBytes > maxBlockBytes) {
             throw std::bad_alloc();
         }
 
+        const auto epoch = bh_pool::poolRoutingEpoch();
         const auto index = sizeClass(std::max(requestedBytes, _minBlockSize));
-        if (index >= 32) throw std::bad_alloc();
-        if (!synchronized_) return allocateLocal(index, requestedBytes, zeroInitialize);
+        if (!synchronized_) return allocateLocal(index, requestedBytes, zeroInitialize, raw);
         const auto& context = bh_pool::poolThreadContext();
         const auto mode = localityEnabled_ && context.bound
             ? bh_pool::poolLocalityMode() : bh_pool::PoolLocalityMode::Legacy;
         const bool local = mode != bh_pool::PoolLocalityMode::Legacy;
-        LocalCache::Owner* owner = nullptr;
         if (local) {
             if (context.localShardId >= _shardCapacity - kMaxShards)
                 throw std::invalid_argument("pool CPU outside frozen topology");
-            if (mode == bh_pool::PoolLocalityMode::LocalCache && cacheLifetimeSafe_ && index < kCacheKeys) {
-                owner = LocalCache::owner(this, &returnCached, context.localShardId);
-                CacheToken token;
-                if (owner && LocalCache::pop(owner, index, token)) {
-#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-                    token.segment->bucket->counters.allocations.fetch_add(1, std::memory_order_relaxed);
-#endif
-                    return activateCached(token, requestedBytes, zeroInitialize);
-                }
-            }
         }
         const std::size_t mask = _shardMask.load(std::memory_order_relaxed);
         const NumaPolicy policy = numaPolicy();
         const std::uint32_t node = local ? context.numaNode :
-            ((policy != NumaPolicy::Off && multi_platforms::has_multiple_numa_nodes())
-                ? multi_platforms::current_numa_node() : 0u);
+            ((policy != NumaPolicy::Off && (bh_pool::detail::OSPageAllocator::numaNodes() > 1))
+                ? bh_pool::detail::OSPageAllocator::currentNode() : 0u);
         const std::size_t shard = local ? kMaxShards + context.localShardId :
             selectShardForNode(mask, node, policy);
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-        // Reuse only reservations from this unbound global shard. Explicit
-        // Legacy mode, pinned threads and NUMA placement keep their own paths.
-        if (!context.bound && cacheLifetimeSafe_ && index <= kUnboundMax &&
-            policy == NumaPolicy::Off &&
+        LocalCache::Owner* owner = nullptr;
+        if (cacheLifetimeSafe_ && index < kCacheKeys &&
             bh_pool::poolLocalityMode() == bh_pool::PoolLocalityMode::LocalCache) {
-            if (auto* cache = unboundCache(shard)) {
-                auto& bin = cache->bins[index - kUnboundMin];
-                if (bin.count) return activateCached(bin.slots[--bin.count], requestedBytes, zeroInitialize);
+            owner = LocalCache::owner(this, &returnCached, shard, epoch);
+            CacheToken token;
+            if (owner && LocalCache::pop(owner, index, token)) {
+#ifdef BH_POOL_LOCALITY_DIAGNOSTICS
+                if (token.segment->ownerCluster != std::numeric_limits<std::size_t>::max())
+                    token.segment->bucket->counters.allocations.fetch_add(1, std::memory_order_relaxed);
+#endif
+                return activateCached(token, requestedBytes, zeroInitialize, raw);
             }
         }
-#endif
         const std::size_t slot = bucketSlot(index, shard);
         struct BucketCache {
             BlockMemPool* pool = nullptr;
@@ -452,13 +492,13 @@ public:
                 cached.shard = shard;
             }
             if (auto* bucket = cached.buckets[index])
-                return allocateFromSelectedBucket(*bucket, index, requestedBytes, zeroInitialize, true, owner);
+                return allocateFromSelectedBucket(*bucket, index, requestedBytes, zeroInitialize, true, owner, raw);
         }
         if (auto* bucket = _bucketPtrs[slot].load(std::memory_order_acquire)) {
             if (local && cacheLifetimeSafe_) cached.buckets[index] = bucket;
-            return allocateFromSelectedBucket(*bucket, index, requestedBytes, zeroInitialize, local, owner);
+            return allocateFromSelectedBucket(*bucket, index, requestedBytes, zeroInitialize, local, owner, raw);
         }
-        const auto bucketSize = std::size_t{1} << index;
+        const auto bucketSize = block_pool_detail::BlockSizeClasses::bytes(index);
         Bucket* bucketPtr = nullptr;
         {
             CatalogGuard write(_bucketMapLock, true, synchronized_);
@@ -468,13 +508,14 @@ public:
                 for (std::size_t s = 0; s < _highWaterShards; ++s) {
                     if (_buckets[bucketSlot(index, s)]) { seen = true; break; }
                 }
-                bucket = std::make_unique<Bucket>(
-                    bucketSize, policy_.maxIdleSegments, policy_.autoReclaimOnRelease, node);
+                bucket = bh_pool::detail::MetaPtr<Bucket>(bh_pool::detail::OSPageAllocator::create<Bucket>(
+                    bucketSize, policy_.maxIdleSegments, policy_.autoReclaimOnRelease, node));
                 bucket->ownerPool = this;
                 bucket->ownerShard = shard;
                 if (local) bucket->ownerCluster = context.clusterIndex;
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
-                if (local) bucket->counters.attach(context.clusterIndex, index, "BlockMemPool");
+                if (local) bucket->counters.attach(context.clusterIndex,
+                    std::bit_width(bucketSize - 1), "BlockMemPool");
 #endif
                 if (shard + 1 > _highWaterShards) _highWaterShards = shard + 1;
                 if (!seen) _bucketOrder[_bucketCount++] = bucketSize;
@@ -483,9 +524,10 @@ public:
             bucketPtr = bucket.get();
         }
         if (local && cacheLifetimeSafe_) cached.buckets[index] = bucketPtr;
-        return allocateFromSelectedBucket(*bucketPtr, index, requestedBytes, zeroInitialize, local, owner);
+        return allocateFromSelectedBucket(*bucketPtr, index, requestedBytes, zeroInitialize, local, owner, raw);
     }
 
+public:
     // Overallocate a pool slot and align within it. The handle keeps the slot
     // index for release; byte_capacity excludes the skipped prefix.
     ByteBlock allocateAligned(std::size_t requestedBytes, std::size_t alignment,
@@ -537,7 +579,7 @@ public:
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
+            const auto idx = sizeClass(_bucketOrder[i]);
             bool active = false;
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
@@ -556,7 +598,7 @@ public:
         sizes.reserve(_bucketCount);
         for (std::size_t i = 0; i < _bucketCount; ++i) {
             const auto size = _bucketOrder[i];
-            const auto idx = bhcpp_bits::countr_zero(size);
+            const auto idx = sizeClass(size);
             bool active = false;
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
@@ -573,7 +615,7 @@ public:
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         std::size_t count = 0;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
+            const auto idx = sizeClass(_bucketOrder[i]);
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
@@ -588,7 +630,7 @@ public:
         CatalogGuard write(_bucketMapLock, true, synchronized_);
         policy_ = policy;
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
+            const auto idx = sizeClass(_bucketOrder[i]);
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
@@ -608,7 +650,7 @@ public:
         PoolStats out;
         CatalogGuard read(_bucketMapLock, false, synchronized_);
         for (std::size_t i = 0; i < _bucketCount; ++i) {
-            const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
+            const auto idx = sizeClass(_bucketOrder[i]);
             for (std::size_t s = 0; s < _highWaterShards; ++s) {
                 const auto& bucket = _buckets[bucketSlot(idx, s)];
                 if (!bucket) continue;
@@ -632,10 +674,9 @@ public:
     }
 
     PoolReclaimResult reclaim(std::uint64_t nowMs, const PoolReclaimPolicy& policy) noexcept {
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-        if (cacheLifetimeSafe_) flushUnbound();
-#endif
+        if (cacheLifetimeSafe_) LocalCache::flushCurrent(this);
         PoolReclaimResult result;
+        std::size_t purged = 0;
         Segment* toDeleteHead = nullptr;
         {
             CatalogGuard read(_bucketMapLock, false, synchronized_);
@@ -643,7 +684,7 @@ public:
                 if (policy.maxReclaimPerCall > 0 && result.segments >= policy.maxReclaimPerCall) {
                     break;
                 }
-                const auto idx = bhcpp_bits::countr_zero(_bucketOrder[i]);
+                const auto idx = sizeClass(_bucketOrder[i]);
                 for (std::size_t s = 0; s < _highWaterShards; ++s) {
                     auto& bucket = _buckets[bucketSlot(idx, s)];
                     if (!bucket) continue;
@@ -720,12 +761,25 @@ public:
                             seg = next;
                         }
                     }
+                    // Retained idle segments keep their address space. Discard
+                    // only whole payload pages; metadata and live slots stay
+                    // mapped. A later allocation faults the pages back in.
+                    const auto purgeDelay = std::min<std::uint64_t>(1000, policy.idleCooldownMs);
+                    for (auto* seg = bucket->emptyHead; seg; seg = seg->emptyNext) {
+                        if (policy.maxReclaimPerCall && purged >= policy.maxReclaimPerCall) break;
+                        const auto emptyAt = seg->becameEmptyMs.load(std::memory_order_relaxed);
+                        if (seg->usedCount.load(std::memory_order_acquire) != 0 ||
+                            seg->purged.load(std::memory_order_relaxed) ||
+                            nowMs < emptyAt || nowMs - emptyAt < purgeDelay) continue;
+                        purgeSegment(*seg);
+                        if (seg->purged.load(std::memory_order_relaxed)) ++purged;
+                    }
                 }
             }
         }
         while (toDeleteHead) {
             Segment* next = toDeleteHead->next;
-            delete toDeleteHead;
+            destroySegment(toDeleteHead);
             toDeleteHead = next;
         }
         return result;
@@ -733,16 +787,14 @@ public:
 
     // Reclaim idle segments only. Existing block handles remain valid.
     void clear() noexcept {
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-        if (cacheLifetimeSafe_) flushUnbound();
-#endif
+        if (cacheLifetimeSafe_) LocalCache::flushCurrent(this);
         Segment* toDeleteHead = nullptr;
         {
             CatalogGuard write(_bucketMapLock, true, synchronized_);
             std::size_t retained = 0;
             for (std::size_t i = 0; i < _bucketCount; ++i) {
                 const auto size = _bucketOrder[i];
-                const auto idx = bhcpp_bits::countr_zero(size);
+                const auto idx = sizeClass(size);
                 bool anyLive = false;
                 for (std::size_t s = 0; s < _highWaterShards; ++s) {
                     auto& bucket = _buckets[bucketSlot(idx, s)];
@@ -784,7 +836,7 @@ public:
         }
         while (toDeleteHead) {
             Segment* next = toDeleteHead->next;
-            delete toDeleteHead;
+            destroySegment(toDeleteHead);
             toDeleteHead = next;
         }
     }
@@ -816,76 +868,29 @@ private:
 
     static constexpr std::uint32_t noSlot = std::numeric_limits<std::uint32_t>::max();
 
-    struct NumaPageBuffer {
-        uint8_t* ptr = nullptr;
-        std::size_t bytes = 0;
-        NumaPageBuffer() = default;
-        NumaPageBuffer(uint8_t* p, std::size_t b) noexcept : ptr(p), bytes(b) {}
-        ~NumaPageBuffer() {
-            if (ptr && bytes > 0) multi_platforms::numa_free_pages(ptr, bytes);
-        }
-        NumaPageBuffer(NumaPageBuffer&& o) noexcept
-            : ptr(std::exchange(o.ptr, nullptr)), bytes(std::exchange(o.bytes, 0)) {}
-        NumaPageBuffer& operator=(NumaPageBuffer&& o) noexcept {
-            if (this != &o) {
-                if (ptr && bytes > 0) multi_platforms::numa_free_pages(ptr, bytes);
-                ptr = std::exchange(o.ptr, nullptr);
-                bytes = std::exchange(o.bytes, 0);
-            }
-            return *this;
-        }
-        NumaPageBuffer(const NumaPageBuffer&) = delete;
-        NumaPageBuffer& operator=(const NumaPageBuffer&) = delete;
-    };
-
     struct Segment {
-        Segment(std::size_t slotSize,
-                std::size_t slotCount,
-                std::size_t storageBytes, bool synchronized,
-                block_pool_detail::HugePageArena* arena,
-                std::uint32_t numaNode,
-                NumaPolicy numaPolicy, bool localizable = false)
-            : extent(arena ? arena->allocate(storageBytes) : block_pool_detail::HugePageExtent{}),
-              numaData(allocateNumaOrEmpty(arena, storageBytes, numaNode, numaPolicy)),
-              heapData((arena || numaData.ptr) ? nullptr : new uint8_t[storageBytes]),
-              data(arena ? extent.data() : (numaData.ptr ? numaData.ptr : heapData.get())),
-              refCounts(synchronized ? new std::atomic<uint32_t>[slotCount] : nullptr),
-              localRefs(synchronized ? nullptr : new uint32_t[slotCount]),
-              bitmap(synchronized ? new std::atomic<uint64_t>[(slotCount + 63) / 64] : nullptr),
-              cacheOwners(localizable ? new void*[slotCount]() : nullptr),
-              storageSize(storageBytes),
+        Segment(std::size_t slotSize, std::size_t slotCount, std::size_t storageBytes,
+                bool sync, bh_pool::detail::OSPageAllocator::Mapping map,
+                std::uint8_t* payload, std::atomic<std::uint32_t>* refs,
+                std::uint32_t* locals, std::atomic<std::uint64_t>* bits) noexcept
+            : mapping(map), data(payload), refCounts(refs), localRefs(locals), bitmap(bits),
+              storageSize(storageBytes), inverseSize(UINT64_MAX / slotSize + 1),
+              sizeClassIndex(static_cast<std::uint8_t>(block_pool_detail::BlockSizeClasses::index(slotSize))),
               blockSize(static_cast<std::uint32_t>(slotSize)),
               capacity(static_cast<std::uint32_t>(slotCount)),
-              bitmapWordCount(static_cast<std::uint32_t>((slotCount + 63) / 64)),
-              synchronized(synchronized) {
-            if (bitmap) {
-                for (std::uint32_t i = 0; i < bitmapWordCount; ++i) {
-                    bitmap[i].store(0, std::memory_order_relaxed);
-                }
-            }
-        }
+              bitmapWordCount(static_cast<std::uint32_t>((slotCount + 63) / 64)), synchronized(sync) {}
 
-        static NumaPageBuffer allocateNumaOrEmpty(block_pool_detail::HugePageArena* arena,
-                                                  std::size_t storageBytes,
-                                                  std::uint32_t numaNode,
-                                                  NumaPolicy numaPolicy) noexcept {
-            if (arena || numaPolicy == NumaPolicy::Off) return {};
-            auto* mapped = static_cast<uint8_t*>(
-                multi_platforms::numa_alloc_pages(storageBytes, numaNode, numaPolicy));
-            return mapped ? NumaPageBuffer(mapped, storageBytes) : NumaPageBuffer{};
-        }
-
-        block_pool_detail::HugePageExtent extent;
-        NumaPageBuffer numaData;
-        std::unique_ptr<uint8_t[]> heapData;
-        uint8_t* const data;
-        std::unique_ptr<std::atomic<uint32_t>[]> refCounts;
-        std::unique_ptr<uint32_t[]> localRefs;
-        std::unique_ptr<std::atomic<uint64_t>[]> bitmap;
-        // Only topology buckets need per-slot ownership. A reserved slot
-        // stays allocated until its owner returns it to the bucket.
-        std::unique_ptr<void*[]> cacheOwners;
+        bh_pool::detail::OSPageAllocator::Mapping mapping;
+        std::uint8_t* const data;
+        std::atomic<std::uint32_t>* const refCounts;
+        std::uint32_t* const localRefs;
+        std::atomic<std::uint64_t>* const bitmap;
+        // A cache owns an entire segment until its final reserved slot returns.
+        // Shared allocations never acquire slots from an owned segment.
+        std::atomic<typename LocalCache::Owner*> cacheOwner{nullptr};
         std::size_t storageSize = 0;
+        const std::uint64_t inverseSize;
+        const std::uint8_t sizeClassIndex;
         std::atomic<std::uint64_t> becameEmptyMs{0};
         Segment* next = nullptr;
         Bucket* bucket = nullptr;
@@ -902,9 +907,51 @@ private:
         std::atomic<std::uint32_t> usedCount{0};
         std::uint32_t nextUnused = 0;
         std::uint32_t freeSlot = noSlot;
+        // 0 = active, 1 = purged, 2 = restoring page accounting.
+        std::atomic<unsigned char> purged{0};
         bool inEmptyList = false;
         const bool synchronized;
     };
+
+    static void destroySegment(Segment* segment) noexcept {
+        if (!segment) return;
+        const auto mapping = segment->mapping;
+        segment->~Segment();
+        bh_pool::detail::OSPageAllocator::unmap(mapping);
+    }
+
+    static std::size_t payloadPageBytes(const Segment& segment) noexcept {
+        const auto page = multi_platforms::os_page_size();
+        return ((segment.storageSize - 1) / page + 1) * page;
+    }
+
+    // Readers can reserve different slots under the same bucket read lock.
+    // Finish restoring the whole payload before any of them uses its pages.
+    static void restoreSegment(Segment& segment) noexcept {
+        auto state = segment.purged.load(std::memory_order_acquire);
+        if (!state) return;
+        if (state == 1 && segment.purged.compare_exchange_strong(
+                state, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            bh_pool::detail::OSPageAllocator::reuse(segment.data, payloadPageBytes(segment));
+            segment.purged.store(0, std::memory_order_release);
+            return;
+        }
+        while (segment.purged.load(std::memory_order_acquire) != 0) {}
+    }
+
+    // Called only while the bucket is exclusively locked and usedCount is zero.
+    static void purgeSegment(Segment& segment) noexcept {
+        if (segment.purged.load(std::memory_order_relaxed)) return;
+        // Payload starts on a page boundary and is the last layout member;
+        // its final page may include unused mapping padding.
+        const auto bytes = payloadPageBytes(segment);
+        if (bh_pool::detail::OSPageAllocator::purge(segment.data, bytes)) {
+            // Local free links live in the discarded payload.
+            segment.freeSlot = noSlot;
+            segment.nextUnused = 0;
+            segment.purged.store(1, std::memory_order_release);
+        }
+    }
 
     struct alignas(64) Bucket {
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
@@ -942,19 +989,17 @@ private:
         std::atomic<bool> autoReclaimOnRelease{true};
     };
 
-    // ceil(log2(bytes)): exact powers stay in their own bucket.
     static unsigned sizeClass(std::size_t bytes) {
-        const auto index = bhcpp_bits::bit_width(bytes - 1);
-        if (index >= std::numeric_limits<std::size_t>::digits) throw std::bad_alloc();
-        return static_cast<unsigned>(index);
+        if (!bytes || bytes > maxBlockBytes) throw std::bad_alloc();
+        return block_pool_detail::BlockSizeClasses::index(bytes);
     }
 
     static std::size_t normalizeMinBlockSize(std::size_t bytes) {
-        return std::size_t{1} << sizeClass(std::max<std::size_t>(64, bytes));
+        return block_pool_detail::BlockSizeClasses::bytes(sizeClass(std::max<std::size_t>(16, bytes)));
     }
 
     static std::size_t normalizeMaxBlockSize(std::size_t bytes, std::size_t minimum) {
-        return std::size_t{1} << sizeClass(std::max(bytes, minimum));
+        return block_pool_detail::BlockSizeClasses::bytes(sizeClass(std::max(bytes, minimum)));
     }
 
     // Lock-free candidate index for synchronized buckets: segment pointers are
@@ -1055,11 +1100,11 @@ private:
     static std::size_t selectShardForNode(std::size_t mask,
                                           std::uint32_t node,
                                           NumaPolicy policy) noexcept {
-        if (policy == NumaPolicy::Off || !multi_platforms::has_multiple_numa_nodes()) {
+        if (policy == NumaPolicy::Off || !(bh_pool::detail::OSPageAllocator::numaNodes() > 1)) {
             return tlsShard() & mask;
         }
         const std::size_t totalShards = mask + 1;
-        const std::size_t nodes = multi_platforms::numa_node_count();
+        const std::size_t nodes = bh_pool::detail::OSPageAllocator::numaNodes();
         if (nodes <= 1 || totalShards < nodes) {
             return tlsShard() & mask;
         }
@@ -1068,21 +1113,21 @@ private:
         return nodeIdx * perNode + (tlsShard() % perNode);
     }
 
-    ByteBlock allocateLocal(unsigned index, std::size_t bytes, bool zeroInitialize) {
+    ByteBlock allocateLocal(unsigned index, std::size_t bytes, bool zeroInitialize, bool raw) {
         auto& bucket = _buckets[bucketSlot(index, 0)];
         if (!bucket) {
-            const auto size = std::size_t{1} << index;
+            const auto size = block_pool_detail::BlockSizeClasses::bytes(index);
             const std::uint32_t node = (numaPolicy() != NumaPolicy::Off)
-                ? multi_platforms::current_numa_node()
+                ? bh_pool::detail::OSPageAllocator::currentNode()
                 : 0u;
-            bucket = std::make_unique<Bucket>(
-                size, policy_.maxIdleSegments, policy_.autoReclaimOnRelease, node);
+            bucket = bh_pool::detail::MetaPtr<Bucket>(bh_pool::detail::OSPageAllocator::create<Bucket>(
+                size, policy_.maxIdleSegments, policy_.autoReclaimOnRelease, node));
             if (_highWaterShards == 0) _highWaterShards = 1;
             _bucketOrder[_bucketCount++] = size;
         }
         if (!bucket->available) {
             const std::uint32_t node = (numaPolicy() != NumaPolicy::Off)
-                ? multi_platforms::current_numa_node()
+                ? bh_pool::detail::OSPageAllocator::currentNode()
                 : bucket->numaNode;
             auto* segment = createSegment(bucket->blockSize, node);
             segment->bucket = bucket.get();
@@ -1093,6 +1138,7 @@ private:
         }
 
         auto& segment = *bucket->available;
+        restoreSegment(segment);
         if (segment.inEmptyList) unlinkEmpty(*bucket, segment);
         std::uint32_t slot;
         if (segment.freeSlot != noSlot) {
@@ -1105,7 +1151,7 @@ private:
         const auto used = segment.usedCount.load(std::memory_order_relaxed) + 1;
         segment.usedCount.store(used, std::memory_order_relaxed);
         if (used == segment.capacity) unlinkAvailable(segment);
-        segment.localRefs[slot] = 1;
+        if (!raw) segment.localRefs[slot] = 1;
         auto* data = segment.data + static_cast<std::size_t>(slot) * segment.blockSize;
         if (zeroInitialize) std::memset(data, 0, bytes);
         return ByteBlock(&segment, slot, static_cast<std::uint32_t>(bytes), data, false);
@@ -1131,41 +1177,81 @@ private:
                     --bucket.segmentCount;
                     ++bucket.reclaimedSegments;
                     bucket.reclaimedBytes += victim->storageSize;
-                    delete victim;
+                    destroySegment(victim);
                 }
             }
         }
     }
 
-    Segment* createSegment(std::size_t blockSize, std::uint32_t numaNode, bool localizable = false) const {
-        const std::size_t minimumBytes = blockSize > _maxPreallocatedBlockSize
-            ? blockSize
-            : blockSize * (_pageSize / std::min(blockSize, _pageSize));
+    Segment* createSegment(std::size_t blockSize, std::uint32_t numaNode, bool cached = false) const {
         const auto maxBytes = std::numeric_limits<std::size_t>::max();
+        const auto minimumBytes = blockSize > _maxPreallocatedBlockSize
+            ? blockSize : blockSize * (_pageSize / std::min(blockSize, _pageSize));
         if (_pagesPerSegment > maxBytes / _pageSize) throw std::bad_alloc();
-        const auto desiredBytes = std::max(minimumBytes, _pagesPerSegment * _pageSize);
-        const auto remainder = desiredBytes % _pageSize;
-        const auto padding = remainder ? _pageSize - remainder : 0;
-        if (desiredBytes > maxBytes - padding) throw std::bad_alloc();
-        const auto storageBytes = desiredBytes + padding;
-        const std::size_t slotCount = std::max<std::size_t>(1, storageBytes / blockSize);
-        if (slotCount > ByteBlock::kAdjustedBit) throw std::bad_alloc();
-        const NumaPolicy policy = numaPolicy();
-        auto* arenaSet = hugeArenaSet_.load(std::memory_order_acquire);
-        auto* arena = arenaSet ? arenaSet->arenaFor(numaNode, policy) : nullptr;
-        return new Segment(blockSize, slotCount, slotCount * blockSize, synchronized_,
-                           arena, numaNode, policy, localizable);
+        auto desired = std::max(minimumBytes, _pagesPerSegment * _pageSize);
+        if (cached && blockSize <= 65536) desired = std::max(desired, blockSize * 8);
+        if (blockSize >= 8192 && blockSize <= 65536) desired = std::max(desired, blockSize * 8);
+        if (desired > maxBytes - (_pageSize - 1)) throw std::bad_alloc();
+        const auto rounded = (desired + _pageSize - 1) / _pageSize * _pageSize;
+        auto slots = std::max<std::size_t>(1, rounded / blockSize);
+        if (cached && synchronized_ && blockSize <= 2048 && _pagesPerSegment <= 65536 / _pageSize) {
+            // Fit the header, reference counts, bitmap and payload in one
+            // 64 KiB mapping. The slot count is chosen once at creation.
+            auto alignUp = [](std::size_t n, std::size_t a) { return (n + a - 1) & ~(a - 1); };
+            std::size_t low = 0, high = 65536 / blockSize;
+            while (low < high) {
+                const auto mid = low + (high - low + 1) / 2;
+                auto meta = alignUp(sizeof(Segment), alignof(std::atomic<std::uint32_t>));
+                meta += mid * sizeof(std::uint32_t);
+                meta = alignUp(meta, alignof(std::atomic<std::uint64_t>));
+                meta += ((mid + 63) / 64) * sizeof(std::atomic<std::uint64_t>);
+                if (alignUp(meta, _pageSize) + mid * blockSize <= 65536) low = mid;
+                else high = mid - 1;
+            }
+            if (low >= 2) slots = low;
+        }
+        if (slots > ByteBlock::kAdjustedBit) throw std::bad_alloc();
+        const auto payload = slots * blockSize;
+        const auto words = (slots + 63) / 64;
+        std::size_t offset = sizeof(Segment);
+        auto reserve = [&](std::size_t n, std::size_t alignment) {
+            if (offset > maxBytes - (alignment - 1)) throw std::bad_alloc();
+            offset = (offset + alignment - 1) & ~(alignment - 1);
+            const auto start = offset;
+            if (n > maxBytes - offset) throw std::bad_alloc();
+            offset += n;
+            return start;
+        };
+        if (slots > maxBytes / sizeof(std::atomic<std::uint32_t>)) throw std::bad_alloc();
+        const auto refsOffset = reserve(slots * sizeof(std::uint32_t), alignof(std::atomic<std::uint32_t>));
+        const auto bitsOffset = reserve(synchronized_ ? words * sizeof(std::atomic<std::uint64_t>) : 0,
+                                        alignof(std::atomic<std::uint64_t>));
+        const auto dataOffset = reserve(payload, _pageSize);
+        constexpr auto highest = std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 1);
+        if (offset > highest) throw std::bad_alloc();
+        const auto span = std::bit_ceil(std::max<std::size_t>(65536, offset));
+        const auto shift = hugePageShift_.load(std::memory_order_acquire);
+        auto mapping = bh_pool::detail::OSPageAllocator::mapSegment(span, numaNode, numaPolicy(), shift);
+        auto* base = static_cast<std::uint8_t*>(mapping.aligned);
+        auto* refs = synchronized_ ? reinterpret_cast<std::atomic<std::uint32_t>*>(base + refsOffset) : nullptr;
+        auto* locals = synchronized_ ? nullptr : reinterpret_cast<std::uint32_t*>(base + refsOffset);
+        auto* bits = synchronized_ ? reinterpret_cast<std::atomic<std::uint64_t>*>(base + bitsOffset) : nullptr;
+        if (synchronized_) {
+            for (std::size_t i = 0; i < slots; ++i) std::construct_at(refs + i, 0u);
+            for (std::size_t i = 0; i < words; ++i) std::construct_at(bits + i, std::uint64_t{0});
+        }
+        return ::new (base) Segment(blockSize, slots, payload, synchronized_, mapping,
+                                   base + dataOffset, refs, locals, bits);
     }
 
     static void returnCached(void*, CacheToken token) noexcept {
-        token.segment->cacheOwners[token.slot] = nullptr;
         releaseSlot(*token.segment, token.slot);
     }
 
     // Called only after the preferred bucket could not be locked immediately.
     // Borrow existing storage from a bounded set of buckets in the same L3.
     // Borrowed slots retain their actual bucket and bypass the caller's cache.
-    ByteBlock tryBorrow(const Bucket& preferred, std::size_t bytes, bool zeroInitialize) {
+    ByteBlock tryBorrow(const Bucket& preferred, std::size_t bytes, bool zeroInitialize, bool raw) {
         if (!bh_pool::poolSiblingBorrowing()) return {};
         const auto& context = bh_pool::poolThreadContext();
         const auto index = sizeClass(preferred.blockSize);
@@ -1186,6 +1272,7 @@ private:
                 }
             }
             auto* data = segment->data + slot * segment->blockSize;
+            if (!raw) segment->refCounts[slot].store(1, std::memory_order_relaxed);
             if (zeroInitialize) std::memset(data, 0, bytes);
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
             bucket->counters.borrowedAllocations.fetch_add(1, std::memory_order_relaxed);
@@ -1196,31 +1283,68 @@ private:
     }
 
     ByteBlock allocateFromSelectedBucket(Bucket& bucket, unsigned index, std::size_t bytes,
-                                         bool zeroInitialize, bool local, LocalCache::Owner* owner) {
-        auto block = owner ? refillCache(bucket, index, bytes, zeroInitialize, owner)
-                           : allocateFromBucket(bucket, bytes, zeroInitialize, local);
+                                         bool zeroInitialize, bool local, LocalCache::Owner* owner, bool raw) {
+        auto block = owner ? refillCache(bucket, index, bytes, zeroInitialize, owner, raw)
+                           : allocateFromBucket(bucket, bytes, zeroInitialize, local, raw);
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
         if (local) block._segment->bucket->counters.allocations.fetch_add(1, std::memory_order_relaxed);
 #endif
         return block;
     }
 
+    // A hint reserves slot zero. Its usedCount pin keeps the segment alive
+    // even when all user blocks have been returned. Release pins after unlocking
+    // the bucket, since the last release may itself need its write lock.
+    static void dropSegmentHints(LocalCache::Owner* owner) noexcept {
+        for (auto& hint : owner->segmentHints) {
+            auto* segment = static_cast<Segment*>(std::exchange(hint, nullptr));
+            if (segment) releaseSlot(*segment, 0);
+        }
+    }
+
     ByteBlock refillCache(Bucket& bucket, unsigned index, std::size_t bytes,
-                          bool zeroInitialize, LocalCache::Owner* owner) {
+                          bool zeroInitialize, LocalCache::Owner* owner, bool raw) {
         CacheToken token;
+        // The hint's pinned segment belongs exclusively to this owner.
+        // Refill it without taking the shared bucket lock.
+        if (auto* hint = static_cast<Segment*>(owner->segmentHints[index])) {
+            std::size_t slot = 0;
+            bool wasEmpty = false;
+            if (tryAcquireSlot(*hint, slot, wasEmpty, owner)) {
+                typename LocalCache::Reservation reservation{owner, index};
+                reservation.push(CacheToken{hint, nullptr, static_cast<std::uint32_t>(slot)});
+                for (std::size_t i = 1; i < LocalCache::refill(index); ++i) {
+                    if (!tryAcquireSlot(*hint, slot, wasEmpty, owner)) break;
+                    reservation.push(CacheToken{hint, nullptr, static_cast<std::uint32_t>(slot)});
+                }
+                (void)LocalCache::pop(owner, index, token);
+                return activateCached(token, bytes, zeroInitialize, raw);
+            }
+        }
+        struct ReleasePin {
+            Segment* segment = nullptr;
+            ~ReleasePin() { if (segment) BlockMemPool::releaseSlot(*segment, 0); }
+        } retired;
         {
             // Reserve a batch under one catalog lock. Slots stay owned by the
             // bucket until the local cache returns them to the shared slab.
             if (!bucket.lock.tryWriteLock()) {
-                if (auto borrowed = tryBorrow(bucket, bytes, zeroInitialize)) return borrowed;
+                if (auto borrowed = tryBorrow(bucket, bytes, zeroInitialize, raw)) return borrowed;
                 bucket.lock.writeLock();
             }
             CatalogGuard guard(bucket.lock, true, SmartLock::adopt);
-            typename LocalCache::Reservation reservation{owner, index};
-            for (std::size_t i = 0; i < LocalCache::refill(index); ++i) {
-                std::size_t slot = 0;
-                bool wasEmpty = false;
-                auto* segment = findSlot(bucket, slot, wasEmpty);
+            owner->dropHints = &dropSegmentHints;
+            auto* segment = static_cast<Segment*>(owner->segmentHints[index]);
+            std::size_t slot = 0;
+            bool wasEmpty = false;
+            bool acquired = segment && tryAcquireSlot(*segment, slot, wasEmpty, owner);
+            if (!acquired) {
+                retired.segment = segment;
+                owner->segmentHints[index] = nullptr;
+                segment = bucket.emptyHead;
+                if (segment && (segment->capacity < 2 ||
+                                segment->usedCount.load(std::memory_order_acquire) != 0 ||
+                                segment->cacheOwner.load(std::memory_order_acquire))) segment = nullptr;
                 if (!segment) {
                     segment = createSegment(bucket.blockSize, bucket.numaNode, true);
                     segment->bucket = &bucket;
@@ -1231,127 +1355,63 @@ private:
                     bucket.head = segment;
                     ++bucket.segmentCount;
                     publishCandidate(bucket, *segment);
-                    if (!tryAcquireSlot(*segment, slot, wasEmpty)) {
-                        removeCandidate(bucket, *segment);
-                        unlinkFromBucketHead(bucket, *segment);
-                        --bucket.segmentCount;
-                        delete segment;
-                        throw std::runtime_error("BlockMemPool failed to reserve a batch");
-                    }
-                    bucket.hint.store(segment, std::memory_order_relaxed);
-                } else if (wasEmpty && segment->inEmptyList && segment->usedCount.load(std::memory_order_acquire) != 0) {
-                    unlinkEmpty(bucket, *segment);
                 }
-                CacheToken reserved{segment, static_cast<std::uint32_t>(slot)};
-                reserved.segment->cacheOwners[reserved.slot] = owner;
-                reservation.push(reserved);
+                if (segment->inEmptyList) unlinkEmpty(bucket, *segment);
+                restoreSegment(*segment);
+                segment->cacheOwner.store(owner, std::memory_order_release);
+                // An idle segment has no occupied bits. Reserve the first
+                // slot as the hint's lifetime pin.
+                segment->bitmap[0].store(1, std::memory_order_relaxed);
+                segment->usedCount.store(1, std::memory_order_release);
+                owner->segmentHints[index] = segment;
+                wasEmpty = false;
+                if (!tryAcquireSlot(*segment, slot, wasEmpty, owner))
+                    throw std::runtime_error("BlockMemPool segment has no usable slots");
+            }
+            typename LocalCache::Reservation reservation{owner, index};
+            reservation.push(CacheToken{segment, nullptr, static_cast<std::uint32_t>(slot)});
+            for (std::size_t i = 1; i < LocalCache::refill(index); ++i) {
+                if (!tryAcquireSlot(*segment, slot, wasEmpty, owner)) break;
+                reservation.push(CacheToken{segment, nullptr, static_cast<std::uint32_t>(slot)});
             }
             (void)LocalCache::pop(owner, index, token);
         }
-        return activateCached(token, bytes, zeroInitialize);
+        return activateCached(token, bytes, zeroInitialize, raw);
     }
 
-    static ByteBlock activateCached(CacheToken token, std::size_t bytes, bool zeroInitialize) noexcept {
-        token.segment->refCounts[token.slot].store(1, std::memory_order_relaxed);
-        auto* data = token.segment->data + static_cast<std::size_t>(token.slot) * token.segment->blockSize;
+    static ByteBlock activateCached(CacheToken token, std::size_t bytes, bool zeroInitialize, bool raw = false) noexcept {
+        if (!raw) token.segment->refCounts[token.slot].store(1, std::memory_order_relaxed);
+        auto* data = token.data ? token.data :
+            token.segment->data + static_cast<std::size_t>(token.slot) * token.segment->blockSize;
         if (zeroInitialize) std::memset(data, 0, bytes);
         return ByteBlock(token.segment, token.slot, static_cast<std::uint32_t>(bytes), data, false);
     }
 
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-    // One small stack per class from 64 B to 4096 B, no speculative refill.
-    // A retained bitmap bit pins its segment until reuse or explicit drain.
-    static constexpr unsigned kUnboundMin = 6; // global minimum block is 64 B
-    static constexpr unsigned kUnboundMax = 12;
-    static constexpr unsigned kUnboundDepth = 8;
-    struct UnboundCache {
-        struct Bin {
-            CacheToken slots[kUnboundDepth];
-            unsigned count = 0;
-        };
-        Bin bins[kUnboundMax - kUnboundMin + 1]{};
-        std::size_t shard = kMaxShards;
-        bh_pool::PoolThreadCleanup cleanup{&flushUnbound, nullptr};
-        UnboundCache() { bh_pool::addPoolThreadCleanup(&cleanup); }
-        ~UnboundCache() {
-            bh_pool::removePoolThreadCleanup(&cleanup);
-            unboundDestroyed_ = true;
-            flushUnbound();
-        }
-    };
-    inline static thread_local UnboundCache* unbound_ = nullptr;
-    inline static thread_local bool unboundDestroyed_ = false;
-
-    static void flushUnbound() noexcept {
-        auto* cache = std::exchange(unbound_, nullptr);
-        if (!cache) return;
-        for (auto& bin : cache->bins) {
-            while (bin.count) {
-                auto token = bin.slots[--bin.count];
-                releaseSlot(*token.segment, token.slot);
-            }
-        }
-    }
-    static UnboundCache* unboundCache(std::size_t shard) noexcept {
-        if (unbound_ && unbound_->shard == shard) return unbound_;
-        if (unboundDestroyed_) return nullptr;
-        flushUnbound();
-        thread_local UnboundCache cache;
-        cache.shard = shard;
-        unbound_ = &cache;
-        return unbound_;
-    }
-
-#endif
-    static void releaseShared(Segment& segment, std::uint32_t slot) noexcept {
+    static void releaseShared(Segment& segment, std::uint32_t slot, std::uint8_t* data = nullptr) noexcept {
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
         if (segment.ownerCluster != std::numeric_limits<std::size_t>::max()) {
             segment.bucket->counters.releases.fetch_add(1, std::memory_order_relaxed);
-            auto* owner = segment.cacheOwners ? static_cast<typename LocalCache::Owner*>(segment.cacheOwners[slot]) : nullptr;
+            auto* owner = segment.cacheOwner.load(std::memory_order_acquire);
             const auto& context = bh_pool::poolThreadContext();
-            if ((owner && owner != LocalCache::current() &&
-                 (!context.bound || context.localShardId != owner->shard)) ||
-                (!owner && (!context.bound || kMaxShards + context.localShardId != segment.ownerShard)))
+            if (owner != LocalCache::current() &&
+                (!context.bound || kMaxShards + context.localShardId != segment.ownerShard))
                 segment.bucket->counters.remoteFrees.fetch_add(1, std::memory_order_relaxed);
         }
 #endif
-        if (segment.cacheOwners) {
-            if (auto* owner = static_cast<typename LocalCache::Owner*>(segment.cacheOwners[slot])) {
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-                LocalCache::recycle(owner, bhcpp_bits::countr_zero(segment.blockSize), CacheToken{&segment, slot});
-#else
-                LocalCache::recycle(owner, sizeClass(segment.blockSize), CacheToken{&segment, slot});
-#endif
-                return;
-            }
+        if (auto* owner = segment.cacheOwner.load(std::memory_order_acquire)) {
+            LocalCache::recycle(owner, segment.sizeClassIndex, CacheToken{&segment, data, slot});
+            return;
         }
-#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
-        releaseUncached(segment, slot);
-    }
-
-    static void releaseUncached(Segment& segment, std::uint32_t slot) noexcept {
-        if (auto* cache = unbound_; cache && segment.ownerShard == cache->shard &&
-            segment.blockSize <= (1u << kUnboundMax) && segment.ownerPool->cacheLifetimeSafe_ &&
-            segment.ownerPool->numaPolicy() == NumaPolicy::Off &&
-            !bh_pool::poolThreadContext().bound &&
-            bh_pool::poolLocalityMode() == bh_pool::PoolLocalityMode::LocalCache) {
-            auto& bin = cache->bins[bhcpp_bits::countr_zero(segment.blockSize) - kUnboundMin];
-            if (bin.count < kUnboundDepth) {
-                bin.slots[bin.count++] = {&segment, slot};
-                return;
-            }
-        }
-#endif
         releaseSlot(segment, slot);
     }
 
-    ByteBlock allocateFromBucket(Bucket& bucket, std::size_t bytes, bool zeroInitialize, bool local) {
+    ByteBlock allocateFromBucket(Bucket& bucket, std::size_t bytes, bool zeroInitialize, bool local, bool raw) {
         std::size_t slot = 0;
         Segment* segment = nullptr;
         bool wasEmpty = false;
         bool createdUnderLock = false;
         if (local && !bucket.lock.tryReadLock()) {
-            if (auto borrowed = tryBorrow(bucket, bytes, zeroInitialize)) return borrowed;
+            if (auto borrowed = tryBorrow(bucket, bytes, zeroInitialize, raw)) return borrowed;
             bucket.lock.readLock();
         } else if (!local) {
             bucket.lock.readLock();
@@ -1378,7 +1438,7 @@ private:
                     removeCandidate(bucket, *segment);
                     unlinkFromBucketHead(bucket, *segment);
                     --bucket.segmentCount;
-                    delete segment;
+                    destroySegment(segment);
                     throw std::runtime_error("BlockMemPool failed to acquire a new slot");
                 }
                 wasEmpty = false;
@@ -1400,6 +1460,7 @@ private:
         }
 
         auto* data = segment->data + slot * segment->blockSize;
+        if (!raw) segment->refCounts[slot].store(1, std::memory_order_relaxed);
         if (zeroInitialize) std::memset(data, 0, bytes);
         return ByteBlock(segment, static_cast<std::uint32_t>(slot), static_cast<std::uint32_t>(bytes), data, false);
     }
@@ -1460,12 +1521,15 @@ private:
     }
 
     static bool tryAcquireSlot(Segment& segment, std::size_t& slotIndex,
-                               bool& wasEmpty) noexcept {
+                               bool& wasEmpty, LocalCache::Owner* owner = nullptr) noexcept {
+        if (segment.cacheOwner.load(std::memory_order_acquire) != owner) return false;
         if (segment.usedCount.load(std::memory_order_relaxed) >= segment.capacity) {
             return false;
         }
         const std::uint32_t words = segment.bitmapWordCount;
-        const std::uint32_t start = static_cast<std::uint32_t>(tlsShard() % words);
+        const std::uint32_t start = owner
+            ? static_cast<std::uint32_t>(segment.nextUnused / 64)
+            : static_cast<std::uint32_t>(tlsShard() % words);
         for (std::uint32_t offset = 0; offset < words; ++offset) {
             const std::uint32_t wordIndex = (start + offset) < words
                 ? (start + offset)
@@ -1480,12 +1544,15 @@ private:
                 const uint64_t desired = word | (uint64_t(1) << bitIndex);
                 if (segment.bitmap[wordIndex].compare_exchange_weak(
                         word, desired, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                    segment.refCounts[candidateIndex].store(1, std::memory_order_release);
+                    restoreSegment(segment);
                     if (segment.usedCount.fetch_add(1, std::memory_order_acq_rel) == 0) {
                         wasEmpty = true;
                         segment.becameEmptyMs.store(0, std::memory_order_relaxed);
                     }
                     slotIndex = candidateIndex;
+                    if (owner)
+                        segment.nextUnused = candidateIndex + 1 < segment.capacity
+                            ? static_cast<std::uint32_t>(candidateIndex + 1) : 0;
                     return true;
                 }
             }
@@ -1501,7 +1568,6 @@ private:
         if (bucketPtr && bucketPtr->hint.load(std::memory_order_relaxed) == nullptr) {
             bucketPtr->hint.store(&segment, std::memory_order_relaxed);
         }
-        segment.refCounts[slotIndex].store(0, std::memory_order_release);
         segment.bitmap[wordIndex].fetch_and(~mask, std::memory_order_release);
         // Keep this slot's count as a lifetime pin until the final access.
         // Otherwise a second releaser can empty and reclaim the segment
@@ -1525,6 +1591,7 @@ private:
                 if (prev == segment.capacity) publishCandidate(bucket, segment);
                 return;
             }
+            segment.cacheOwner.store(nullptr, std::memory_order_release);
             if (segment.usedCount.load(std::memory_order_acquire) == 0 &&
                 !segment.inEmptyList) {
                 publishCandidate(bucket, segment);
@@ -1552,7 +1619,7 @@ private:
                 }
             }
         }
-        delete victim;
+        destroySegment(victim);
     }
 
     static void destroyBucket(Bucket* bucket) noexcept {
@@ -1564,7 +1631,7 @@ private:
 
         while (current != nullptr) {
             Segment* next = current->next;
-            delete current;
+            destroySegment(current);
             current = next;
         }
     }
@@ -1578,25 +1645,60 @@ private:
     const bool localityEnabled_;
     bool cacheLifetimeSafe_ = false;
     std::atomic<std::uint8_t> numaPolicy_{
-        static_cast<std::uint8_t>(multi_platforms::default_numa_policy())
+        static_cast<std::uint8_t>(bh_pool::detail::OSPageAllocator::defaultNumaPolicy())
     };
-    inline static std::atomic<block_pool_detail::NumaHugePageArenaSet*> hugeArenaSet_{nullptr};
+    inline static std::atomic<unsigned> hugePageShift_{0};
 
     mutable RWSmartLock _bucketMapLock;
     PoolReclaimPolicy policy_;
     // Power-of-two bins bootstrap the allocator without allocating through itself.
-    static constexpr auto bucketSlots = std::numeric_limits<std::size_t>::digits;
+    static constexpr auto bucketSlots = block_pool_detail::BlockSizeClasses::count;
     const std::size_t _shardCapacity;
     std::atomic<std::size_t> _shardMask;
     std::size_t _highWaterShards = 0;
-    std::unique_ptr<std::unique_ptr<Bucket>[]> _buckets;
-    std::unique_ptr<std::atomic<Bucket*>[]> _bucketPtrs;
+    bh_pool::detail::MetaArray<bh_pool::detail::MetaPtr<Bucket>> _buckets;
+    bh_pool::detail::MetaArray<std::atomic<Bucket*>> _bucketPtrs;
     std::array<std::size_t, bucketSlots> _bucketOrder{};
     std::size_t _bucketCount = 0;
 };
 
 // Named spelling for shared pools. The existing BlockMemPool API is equally thread-safe.
 using ThreadSafeBlockMemPool = BlockMemPool;
+
+inline void* BlockMemPool::CacheLink::address(CacheToken token) noexcept {
+    auto* data = token.data ? token.data :
+        token.segment->data + static_cast<std::size_t>(token.slot) * token.segment->blockSize;
+    static_assert(2 * sizeof(void*) <= 16);
+    std::memcpy(data + sizeof(void*), &token.segment, sizeof(token.segment));
+    return data;
+}
+inline BlockMemPool::CacheToken BlockMemPool::CacheLink::token(void* node) noexcept {
+    Segment* segment;
+    std::memcpy(&segment, static_cast<std::uint8_t*>(node) + sizeof(void*), sizeof(segment));
+    auto* data = static_cast<std::uint8_t*>(node);
+    const auto offset = static_cast<std::uint64_t>(data - segment->data);
+    const auto inverse = segment->inverseSize;
+#if defined(__SIZEOF_INT128__)
+    const auto slot = static_cast<std::uint64_t>((static_cast<__uint128_t>(offset) * inverse) >> 64);
+#else
+    // High half of a 64 by 64 multiply on targets without a 128-bit integer.
+    const auto a0 = static_cast<std::uint32_t>(offset), b0 = static_cast<std::uint32_t>(inverse);
+    const auto a1 = offset >> 32, b1 = inverse >> 32;
+    const auto carry = (static_cast<std::uint64_t>(a0) * b0) >> 32;
+    const auto t = a1 * b0 + carry;
+    const auto u = static_cast<std::uint64_t>(a0) * b1 + static_cast<std::uint32_t>(t);
+    const auto slot = a1 * b1 + (t >> 32) + (u >> 32);
+#endif
+    return {segment, data, static_cast<std::uint32_t>(slot)};
+}
+inline std::size_t BlockMemPool::CacheLink::keyFromNode(void* node) noexcept {
+    Segment* segment;
+    std::memcpy(&segment, static_cast<std::uint8_t*>(node) + sizeof(void*), sizeof(segment));
+    return segment->sizeClassIndex;
+}
+inline std::size_t BlockMemPool::CacheLink::key(CacheToken token) noexcept {
+    return token.segment->sizeClassIndex;
+}
 
 template<typename T>
 inline std::size_t BlockMemPool::Block<T>::use_count() const noexcept {
@@ -1629,7 +1731,7 @@ inline void BlockMemPool::Block<T>::release() noexcept {
         if (--_segment->localRefs[slotIndex()] == 0)
             BlockMemPool::releaseLocal(*_segment, slotIndex());
     } else if (_segment->refCounts[slotIndex()].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        BlockMemPool::releaseShared(*_segment, slotIndex());
+        BlockMemPool::releaseShared(*_segment, slotIndex(), (_slotIndex & kAdjustedBit) ? nullptr : _data);
     }
 
     detach();
