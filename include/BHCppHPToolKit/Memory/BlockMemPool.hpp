@@ -270,7 +270,14 @@ public:
 
     // Drain this thread's reservations before collecting a benchmark sample
     // or retiring an event loop. Outstanding shared blocks remain valid.
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+    static void flushCurrentPoolCache() noexcept {
+        LocalCache::flushCurrent();
+        flushUnbound();
+    }
+#else
     static void flushCurrentPoolCache() noexcept { LocalCache::flushCurrent(); }
+#endif
 
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
     std::vector<bh_pool::PoolShardSample> localityStats() const {
@@ -419,6 +426,18 @@ public:
                 ? multi_platforms::current_numa_node() : 0u);
         const std::size_t shard = local ? kMaxShards + context.localShardId :
             selectShardForNode(mask, node, policy);
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+        // Reuse only reservations from this unbound global shard. Explicit
+        // Legacy mode, pinned threads and NUMA placement keep their own paths.
+        if (!context.bound && cacheLifetimeSafe_ && index <= kUnboundMax &&
+            policy == NumaPolicy::Off &&
+            bh_pool::poolLocalityMode() == bh_pool::PoolLocalityMode::LocalCache) {
+            if (auto* cache = unboundCache(shard)) {
+                auto& bin = cache->bins[index - kUnboundMin];
+                if (bin.count) return activateCached(bin.slots[--bin.count], requestedBytes, zeroInitialize);
+            }
+        }
+#endif
         const std::size_t slot = bucketSlot(index, shard);
         struct BucketCache {
             BlockMemPool* pool = nullptr;
@@ -613,6 +632,9 @@ public:
     }
 
     PoolReclaimResult reclaim(std::uint64_t nowMs, const PoolReclaimPolicy& policy) noexcept {
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+        if (cacheLifetimeSafe_) flushUnbound();
+#endif
         PoolReclaimResult result;
         Segment* toDeleteHead = nullptr;
         {
@@ -711,6 +733,9 @@ public:
 
     // Reclaim idle segments only. Existing block handles remain valid.
     void clear() noexcept {
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+        if (cacheLifetimeSafe_) flushUnbound();
+#endif
         Segment* toDeleteHead = nullptr;
         {
             CatalogGuard write(_bucketMapLock, true, synchronized_);
@@ -989,6 +1014,13 @@ private:
 
     static void unlinkEmpty(Bucket& bucket, Segment& segment) noexcept {
         if (!segment.inEmptyList) return;
+        // Frequent last-free / first-reuse cycle. The sole entry has no neighbours.
+        if (bucket.emptyCount == 1) {
+            bucket.emptyHead = bucket.emptyTail = nullptr;
+            bucket.emptyCount = 0;
+            segment.inEmptyList = false;
+            return;
+        }
         if (segment.emptyPrev) segment.emptyPrev->emptyNext = segment.emptyNext;
         else bucket.emptyHead = segment.emptyNext;
         if (segment.emptyNext) segment.emptyNext->emptyPrev = segment.emptyPrev;
@@ -1184,7 +1216,8 @@ private:
                 bucket.lock.writeLock();
             }
             CatalogGuard guard(bucket.lock, true, SmartLock::adopt);
-            for (std::size_t i = 0; i < LocalCache::batch; ++i) {
+            typename LocalCache::Reservation reservation{owner, index};
+            for (std::size_t i = 0; i < LocalCache::refill(index); ++i) {
                 std::size_t slot = 0;
                 bool wasEmpty = false;
                 auto* segment = findSlot(bucket, slot, wasEmpty);
@@ -1211,7 +1244,7 @@ private:
                 }
                 CacheToken reserved{segment, static_cast<std::uint32_t>(slot)};
                 reserved.segment->cacheOwners[reserved.slot] = owner;
-                LocalCache::reserve(owner, index, reserved);
+                reservation.push(reserved);
             }
             (void)LocalCache::pop(owner, index, token);
         }
@@ -1225,6 +1258,51 @@ private:
         return ByteBlock(token.segment, token.slot, static_cast<std::uint32_t>(bytes), data, false);
     }
 
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+    // One small stack per class from 64 B to 4096 B, no speculative refill.
+    // A retained bitmap bit pins its segment until reuse or explicit drain.
+    static constexpr unsigned kUnboundMin = 6; // global minimum block is 64 B
+    static constexpr unsigned kUnboundMax = 12;
+    static constexpr unsigned kUnboundDepth = 8;
+    struct UnboundCache {
+        struct Bin {
+            CacheToken slots[kUnboundDepth];
+            unsigned count = 0;
+        };
+        Bin bins[kUnboundMax - kUnboundMin + 1]{};
+        std::size_t shard = kMaxShards;
+        bh_pool::PoolThreadCleanup cleanup{&flushUnbound, nullptr};
+        UnboundCache() { bh_pool::addPoolThreadCleanup(&cleanup); }
+        ~UnboundCache() {
+            bh_pool::removePoolThreadCleanup(&cleanup);
+            unboundDestroyed_ = true;
+            flushUnbound();
+        }
+    };
+    inline static thread_local UnboundCache* unbound_ = nullptr;
+    inline static thread_local bool unboundDestroyed_ = false;
+
+    static void flushUnbound() noexcept {
+        auto* cache = std::exchange(unbound_, nullptr);
+        if (!cache) return;
+        for (auto& bin : cache->bins) {
+            while (bin.count) {
+                auto token = bin.slots[--bin.count];
+                releaseSlot(*token.segment, token.slot);
+            }
+        }
+    }
+    static UnboundCache* unboundCache(std::size_t shard) noexcept {
+        if (unbound_ && unbound_->shard == shard) return unbound_;
+        if (unboundDestroyed_) return nullptr;
+        flushUnbound();
+        thread_local UnboundCache cache;
+        cache.shard = shard;
+        unbound_ = &cache;
+        return unbound_;
+    }
+
+#endif
     static void releaseShared(Segment& segment, std::uint32_t slot) noexcept {
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
         if (segment.ownerCluster != std::numeric_limits<std::size_t>::max()) {
@@ -1239,10 +1317,31 @@ private:
 #endif
         if (segment.cacheOwners) {
             if (auto* owner = static_cast<typename LocalCache::Owner*>(segment.cacheOwners[slot])) {
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+                LocalCache::recycle(owner, bhcpp_bits::countr_zero(segment.blockSize), CacheToken{&segment, slot});
+#else
                 LocalCache::recycle(owner, sizeClass(segment.blockSize), CacheToken{&segment, slot});
+#endif
                 return;
             }
         }
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+        releaseUncached(segment, slot);
+    }
+
+    static void releaseUncached(Segment& segment, std::uint32_t slot) noexcept {
+        if (auto* cache = unbound_; cache && segment.ownerShard == cache->shard &&
+            segment.blockSize <= (1u << kUnboundMax) && segment.ownerPool->cacheLifetimeSafe_ &&
+            segment.ownerPool->numaPolicy() == NumaPolicy::Off &&
+            !bh_pool::poolThreadContext().bound &&
+            bh_pool::poolLocalityMode() == bh_pool::PoolLocalityMode::LocalCache) {
+            auto& bin = cache->bins[bhcpp_bits::countr_zero(segment.blockSize) - kUnboundMin];
+            if (bin.count < kUnboundDepth) {
+                bin.slots[bin.count++] = {&segment, slot};
+                return;
+            }
+        }
+#endif
         releaseSlot(segment, slot);
     }
 

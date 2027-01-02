@@ -30,6 +30,15 @@ struct BorrowItem { int value; };
 
 // Lock a preferred shard in the test to exercise borrowing deterministically.
 struct PoolLocalityTestAccess {
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+    template<class T> static auto legacyShard(SegmentedObjectPool<T>& pool, unsigned i) {
+        return pool.shardCtrl_->shards[i].load();
+    }
+    static unsigned unboundCount(unsigned key) {
+        auto* cache = BlockMemPool::unbound_;
+        return cache ? cache->bins[key - BlockMemPool::kUnboundMin].count : 0;
+    }
+#endif
     static void lockBlock(std::size_t cpu, unsigned sizeClass) {
         auto& pool = BlockMemPool::global();
         pool._bucketPtrs[pool.bucketSlot(sizeClass, pool.kMaxShards + cpu)].load()->lock.writeLock();
@@ -78,6 +87,78 @@ struct Held {
     std::vector<std::shared_ptr<Item>> objects;
 };
 
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+static void checkUnbound(const bh_pool::PoolThreadContext& pinned) {
+    auto& pool = BlockMemPool::global();
+    const auto policy = pool.numaPolicy();
+    pool.setNumaPolicy(BlockMemPool::NumaPolicy::Off);
+    BlockMemPool::flushCurrentPoolCache();
+    const auto before = pool.stats().liveObjects;
+    std::thread worker([&] {
+        std::array<BlockMemPool::ByteBlock, 12> held;
+        for (unsigned key = 6; key <= 12; ++key) {
+            for (auto& h : held) h = pool.allocate(1u << key);
+            auto copy = held[0];
+            for (auto& h : held) h = {};
+            check(PoolLocalityTestAccess::unboundCount(key) == 8);
+            auto zero = pool.allocate(1u << key, true);
+            check(zero.bytes() != copy.bytes() && zero.use_count() == 1);
+            for (unsigned i = 0; i < (1u << key); ++i) check(zero.bytes()[i] == 0);
+        }
+        auto survivor = pool.allocate(128);
+        survivor.bytes()[0] = 77;
+        pool.clear();
+        check(survivor.bytes()[0] == 77 && pool.stats().liveObjects == before + 1);
+        survivor = {};
+        auto outstanding = pool.allocate(128);
+        std::thread other([&, h = std::move(outstanding)]() mutable {
+            simulate(pinned);
+            h = {};
+            check(PoolLocalityTestAccess::unboundCount(7) == 0);
+            auto local = pool.allocate(128);
+            check(PoolLocalityTestAccess::blockShard(local) == pinned.localShardId);
+        });
+        other.join();
+        (void)pool.allocate(128);
+        bh_pool::unregisterPoolThread();
+        check(PoolLocalityTestAccess::unboundCount(7) == 0);
+        (void)pool.allocate(128); // drained by TLS destruction
+    });
+    worker.join();
+    check(pool.stats().liveObjects == before);
+    pool.setNumaPolicy(policy);
+
+    // Force four original shards, then interleave their slots in a single
+    // consumer after reducing the preferred shard count. Exercise both
+    // overflow and TLS teardown with a different topology at release time.
+    struct LegacyNode { unsigned value; };
+    auto& objects = SegmentedObjectPool<LegacyNode>::instance();
+    objects.setShardCount(4);
+    std::array<LegacyNode*, 256> slots{};
+    for (unsigned i = 0; i < 4; ++i) {
+        std::thread producer([&] {
+            for (unsigned j = i; j < slots.size(); j += 4)
+                slots[j] = objects.atomic_allocate_storage();
+        });
+        producer.join();
+        auto* shard = PoolLocalityTestAccess::legacyShard(objects, i);
+        check(shard != nullptr);
+        shard->lock.lock();
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        PoolLocalityTestAccess::legacyShard(objects, i)->lock.unlock();
+    objects.setShardCount(1);
+    std::thread consumer([&] {
+        simulate(pinned);
+        for (auto* slot : slots) objects.atomic_deallocate_storage(slot);
+    });
+    consumer.join();
+    check(objects.atomic_stats().liveObjects == 0);
+    objects.atomic_reclaimIdle();
+    check(objects.atomic_stats().totalSegments == 0);
+}
+
+#endif
 int main() {
     std::vector<multi_platforms::CPUCoreInfo> cpus{
         {7, multi_platforms::CPUCoreType::Unknown, 4, 44, 3},
@@ -203,6 +284,81 @@ int main() {
     std::thread sameShard([&] { simulate(a); TestCache::recycle(cacheOwner, 0, token); });
     sameShard.join();
     check(returned.load() == 1);
+    // Overflow, nested scopes, partial batches and a close before the final flush.
+    for (int i = 0; i < 75; ++i) {
+        TestCache::reserve(cacheOwner, 0, i);
+        check(TestCache::pop(cacheOwner, 0, token));
+    }
+    std::thread producer([&] {
+        simulate(b);
+        bh_pool::RemoteFreeBatch batch;
+        for (int i = 0; i < 71; ++i) TestCache::recycle(cacheOwner, 0, i);
+        bh_pool::RemoteFreeBatch nested;
+        TestCache::recycle(cacheOwner, 0, 71);
+    });
+    producer.join();
+    check(returned.load() == 9);
+    {
+        simulate(b);
+        // A real remote thread must not see the owner's TLS stack.
+        std::promise<void> pending, closed;
+        auto resume = closed.get_future();
+        std::thread delayed([&] {
+            simulate(b);
+            bh_pool::RemoteFreeBatch batch;
+            for (int i = 72; i < 75; ++i) TestCache::recycle(cacheOwner, 0, i);
+            pending.set_value();
+            resume.wait();
+        });
+        pending.get_future().wait();
+        TestCache::flushCurrent();
+        closed.set_value();
+        delayed.join();
+        check(returned.load() == 76);
+        simulate(a);
+    }
+
+    // Fill adjacent compact stacks at all block size boundaries. A wrong
+    // offset can silently overwrite a neighbour without tripping ASan.
+    using Mixed = bh_pool::detail::PoolLocalCache<TestCacheTag, int, 16>;
+    std::atomic<int> mixedReturned{0};
+    auto* mixedOwner = Mixed::owner(&mixedReturned, giveBack, a.localShardId);
+    int total = 0;
+    for (int k = 6; k < 16; ++k) {
+        for (int i = 0; i < static_cast<int>(Mixed::limit(k)); ++i) {
+            Mixed::reserve(mixedOwner, k, k * 100 + i);
+            ++total;
+        }
+    }
+    for (int k = 6; k < 16; ++k) {
+        for (int i = static_cast<int>(Mixed::limit(k)); i-- > 0;) {
+            check(Mixed::pop(mixedOwner, k, token));
+            check(token == k * 100 + i);
+        }
+        for (std::size_t i = 0; i < Mixed::limit(k); ++i)
+            Mixed::recycle(mixedOwner, k, k * 100 + static_cast<int>(i));
+    }
+    Mixed::flushCurrent();
+    check(mixedReturned.load() == total);
+
+    using LargeCache = bh_pool::detail::PoolLocalCache<TestCacheTag, int, 1, 32768>;
+    static_assert(LargeCache::limit(0) == 2 && LargeCache::refill(0) == 1);
+    auto* largeOwner = LargeCache::owner(&returned, giveBack, a.localShardId);
+    for (int i = 0; i < 7; ++i) {
+        LargeCache::reserve(largeOwner, 0, i);
+        check(LargeCache::pop(largeOwner, 0, token));
+    }
+    std::thread remoteLarge([&] {
+        simulate(b);
+        bh_pool::RemoteFreeBatch batch;
+        for (int i = 0; i < 7; ++i) LargeCache::recycle(largeOwner, 0, i);
+    });
+    remoteLarge.join();
+    check(LargeCache::pop(largeOwner, 0, token));
+    check(largeOwner->remoteCount == 5 && largeOwner->counts[0] == 1);
+    LargeCache::recycle(largeOwner, 0, token);
+    LargeCache::flushCurrent();
+    check(returned.load() == 83);
     TestCache::flushCurrent();
     bh_pool::unregisterPoolThread();
 
@@ -412,7 +568,12 @@ int main() {
             {
                 auto& other = exchange[(i + 7) % 8];
                 SmartLock::Guard lock(other.mailboxLock);
-                other.held = {};
+                if (round % 2) {
+                    bh_pool::RemoteFreeBatch batch;
+                    other.held = {};
+                } else {
+                    other.held = {};
+                }
             }
             barrier.arrive_and_wait();
         }
@@ -420,6 +581,9 @@ int main() {
     });
     for (auto& thread : threads) thread.join();
     check(Item::live.load() == 0);
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+    checkUnbound(a);
+#endif
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
     bool blockCounted = false, objectCounted = false, remoteCounted = false;
     for (const auto& sample : bh_pool::poolLocalityStats()) {

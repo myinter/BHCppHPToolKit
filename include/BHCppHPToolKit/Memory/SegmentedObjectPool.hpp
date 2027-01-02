@@ -182,7 +182,7 @@ class SegmentedObjectPool {
 #endif
     static_assert(!std::is_abstract<T>::value, "T must be a complete, non-abstract type");
     struct CacheTag {};
-    using LocalCache = bh_pool::detail::PoolLocalCache<CacheTag, void*, 1>;
+    using LocalCache = bh_pool::detail::PoolLocalCache<CacheTag, void*, 1, sizeof(T)>;
 
     struct Segment {
         block_pool_detail::HugePageExtent extent;
@@ -552,10 +552,11 @@ public:
                         shard->lock.lock();
                     }
                     LockGuard g(shard->lock, SmartLock::adopt);
-                    for (std::size_t i = 0; i < LocalCache::batch; ++i) {
+                    typename LocalCache::Reservation reservation{owner, 0};
+                    for (std::size_t i = 0; i < LocalCache::refill(0); ++i) {
                         void* reserved = takeSlotFromShard(*shard);
                         setSlotOwner(reserved, reinterpret_cast<std::uintptr_t>(owner));
-                        LocalCache::reserve(owner, 0, reserved);
+                        reservation.push(reserved);
                     }
                     (void)LocalCache::pop(owner, 0, slot);
                     return recordLocalAllocation(shard, slot);
@@ -610,7 +611,14 @@ public:
                 returnLocalSlot(slot, tag >> 1, false);
                 return;
             }
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+            // Every slot leaving a singleton shard has a tag, including
+            // index zero. Non-singleton pools never enter this branch.
+            assert(tag != 0);
+            if (!(tag & kLegacyTag)) {
+#else
             if (tag) {
+#endif
                 auto* owner = reinterpret_cast<typename LocalCache::Owner*>(tag);
 #ifdef BH_POOL_LOCALITY_DIAGNOSTICS
                 auto* local = shardCtrl_->localShards.load(std::memory_order_acquire);
@@ -624,7 +632,11 @@ public:
                 LocalCache::recycle(owner, 0, slot);
                 return;
             }
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+            // Legacy slots stay in the unbound TLS stack until overflow or exit.
+#else
             // Zero denotes legacy storage, even in a mixed-mode process.
+#endif
             auto& cache = tlsCache();
             const std::uint32_t epoch = shardCtrl_->clearEpoch.load(std::memory_order_acquire);
             if (cache.epoch != epoch) {
@@ -898,9 +910,16 @@ private:
         return shardCtrl_ && shardCtrl_->useTlsCache ? kOwnerPrefix : 0;
     }
     std::size_t slotStride() const noexcept { return kSlotSize + slotPrefix(); }
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+    // Prefix: low bits 10 encode a stable legacy shard index, 00 an Owner,
+    // zero an unassigned slot. Check odd topology tags before kLegacyTag.
+    static constexpr std::uintptr_t kLegacyTag = 2;
+    static_assert(alignof(typename LocalCache::Owner) >= 4);
+#else
     // Prefix: zero for legacy, aligned Owner pointer for cached slots,
     // odd encoded shard index for uncached topology slots.
     static_assert(alignof(typename LocalCache::Owner) >= 2);
+#endif
     static_assert(sizeof(std::uintptr_t) == sizeof(void*));
     static std::uintptr_t slotOwner(void* slot) noexcept {
         std::uintptr_t owner = 0;
@@ -1232,6 +1251,42 @@ private:
         return LockedShard(s, fallback);
     }
 
+#ifdef BH_POOL_EXPERIMENTAL_UNBOUND
+    void refillTlsCache(TlsCache& cache) {
+        auto locked = acquireShardForAlloc();
+        while (cache.count < kTlsBatch) {
+            auto* slot = takeSlotFromShard(*locked.shard);
+            setSlotOwner(slot, (locked.index << 2) | kLegacyTag);
+            cache.slots[cache.count++] = slot;
+        }
+    }
+
+    // Legacy shards remain allocated for the singleton lifetime. The original
+    // index survives TLS transfer and changes to the active allocation limit.
+    void flushTlsBatch(TlsCache& cache, std::uint32_t n) noexcept {
+        const auto end = cache.count - std::min(n, cache.count);
+        Segment* victims = nullptr;
+        while (cache.count > end) {
+            const auto tag = slotOwner(cache.slots[cache.count - 1]);
+            assert((tag & 3) == kLegacyTag && (tag >> 2) < kMaxShards);
+            auto* shard = shardCtrl_->shards[tag >> 2].load(std::memory_order_acquire);
+            // Avoid starting the spin timer for an uncontended batch.
+            if (!shard->lock.try_lock()) shard->lock.lock();
+            LockGuard guard(shard->lock, SmartLock::adopt);
+            do {
+                void* slot = cache.slots[--cache.count];
+                auto* seg = findSegmentIn(shard->sortedSegments, slot);
+                assert(seg);
+                if (auto* victim = returnSlotToShard(*shard, seg, slot)) {
+                    victim->reclaimNext = victims;
+                    victims = victim;
+                }
+            } while (cache.count > end && slotOwner(cache.slots[cache.count - 1]) == tag);
+        }
+        destroySegmentList(victims);
+    }
+
+#else
     void refillTlsCache(TlsCache& cache) {
         auto locked = acquireShardForAlloc();
         while (cache.count < kTlsBatch) {
@@ -1315,6 +1370,7 @@ private:
         destroySegmentList(victimsHead);
     }
 
+#endif
     static Segment* findSegmentIn(const std::vector<Segment*>& sorted, void* slot) noexcept {
         const auto* addr = static_cast<const unsigned char*>(slot);
         auto it = std::upper_bound(
@@ -1633,6 +1689,13 @@ private:
 
     void unlinkEmpty(Segment& seg) noexcept {
         if (!seg.inEmptyList) return;
+        // Frequent last-free / first-reuse cycle. The sole entry has no neighbours.
+        if (empty_count_ == 1) {
+            emptyHead_ = emptyTail_ = nullptr;
+            empty_count_ = 0;
+            seg.inEmptyList = false;
+            return;
+        }
         if (seg.emptyPrev) seg.emptyPrev->emptyNext = seg.emptyNext;
         else emptyHead_ = seg.emptyNext;
         if (seg.emptyNext) seg.emptyNext->emptyPrev = seg.emptyPrev;
@@ -1654,6 +1717,10 @@ private:
 
     Segment* findSegment(void* slot) const noexcept {
         const auto* addr = static_cast<const unsigned char*>(slot);
+        if (sortedSegments_.size() == 1) {
+            auto* seg = sortedSegments_.front();
+            return addr >= seg->data && addr < seg->data + seg->storageBytes ? seg : nullptr;
+        }
         auto it = std::upper_bound(
             sortedSegments_.begin(), sortedSegments_.end(), addr,
             [](const unsigned char* a, const Segment* s) { return a < s->data; });

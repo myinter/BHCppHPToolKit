@@ -11,6 +11,10 @@ include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 
 add_library(BHCppHPToolKit INTERFACE)
+option(BH_POOL_EXPERIMENTAL_UNBOUND "Enable experimental unbound pool caches and shard tags" OFF)
+if(BH_POOL_EXPERIMENTAL_UNBOUND)
+    target_compile_definitions(BHCppHPToolKit INTERFACE BH_POOL_EXPERIMENTAL_UNBOUND=1)
+endif()
 add_library(BHCppHPToolKit::BHCppHPToolKit ALIAS BHCppHPToolKit)
 
 target_compile_features(BHCppHPToolKit INTERFACE cxx_std_20)
